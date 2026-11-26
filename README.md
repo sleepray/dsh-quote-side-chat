@@ -1,5 +1,7 @@
 # dsh-quote-side-chat
 
+> 中文说明见 [README.zh.md](./README.zh.md)
+
 Quote text from a conversation into a tray above the composer, reply to each
 quote inline, and send them all in one message — while a side chat keeps
 working next to the main turn.

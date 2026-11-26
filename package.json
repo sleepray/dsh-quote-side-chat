@@ -17,11 +17,14 @@
     "locale/*.json",
     "assets",
     "docs",
+    "README.zh.md",
     "README.md",
     "LICENSE"
   ],
   "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
     "client": {
       "platform": "web",
       "immediately": true,
@@ -31,8 +34,20 @@
       ]
     }
   },
-  "keywords": ["dsh", "deepseek-harness", "plugin", "quote", "chat", "side-chat"],
-  "engines": { "node": ">=20" },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "plugin",
+    "quote",
+    "chat",
+    "side-chat"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
   "license": "MIT",
-  "repository": { "type": "git", "url": "git+https://github.com/sleepray/dsh-quote-side-chat.git" }
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sleepray/dsh-quote-side-chat.git"
+  }
 }

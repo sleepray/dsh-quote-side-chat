@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "Quote side chat",
-    "description": "Select text in a conversation to quote it into a tray above the composer, reply to each quote inline, then send them all in one message. A side chat keeps working while the main turn runs.",
+    "title": "引用与边聊 (Quote side chat)",
+    "description": "在对话里选中文字即可引用到输入框上方的托盘，每条引用都能单独写回复，最后一起发送；主对话运行期间还能在旁边开一个侧聊继续问，结论可以再引回托盘。",
     "detail": "docs/DETAIL.md"
   }
 }

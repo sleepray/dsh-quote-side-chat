@@ -3,7 +3,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { useCallback, useEffect, useMemo, useRef, useState } = React
+    const { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } = React
 
     const API = '/quote-chat/api/'
 
@@ -193,6 +193,8 @@ window.__ModuleLoader__.load({
       const [sideInput, setSideInput] = useState('')
       const [sideRunning, setSideRunning] = useState(false)
       const replyRefs = useRef(new Map())
+      const toolbarRef = useRef(null)
+      const [toolbarOffset, setToolbarOffset] = useState({ x: 0, y: 0 })
 
       /* ---- selection toolbar ---- */
       useEffect(() => {
@@ -228,6 +230,30 @@ window.__ModuleLoader__.load({
           document.removeEventListener('selectionchange', compute)
         }
       }, [])
+
+      /**
+       * A transformed (or filtered) ancestor turns `position: fixed` into a
+       * containing block, so viewport coordinates drift. Measure the real
+       * origin with a throwaway 0/0 placement and compensate. Layout effects
+       * run before paint, so nothing flickers.
+       */
+      useLayoutEffect(() => {
+        const node = toolbarRef.current
+        if (node === null) return
+        const saved = { left: node.style.left, top: node.style.top, transform: node.style.transform }
+        node.style.transform = 'none'
+        node.style.left = '0px'
+        node.style.top = '0px'
+        const rect = node.getBoundingClientRect()
+        node.style.left = saved.left
+        node.style.top = saved.top
+        node.style.transform = saved.transform
+        setToolbarOffset((current) =>
+          Math.abs(current.x - rect.left) < 1 && Math.abs(current.y - rect.top) < 1
+            ? current
+            : { x: rect.left, y: rect.top },
+        )
+      }, [selection, toolbarOffset.x, toolbarOffset.y])
 
       const addQuote = useCallback((text) => {
         const value = (text ?? '').trim()
@@ -377,7 +403,11 @@ window.__ModuleLoader__.load({
           ? null
           : h(
               'div',
-              { className: 'qsc-toolbar', style: { left: selection.x, top: selection.y } },
+              {
+                className: 'qsc-toolbar',
+                ref: toolbarRef,
+                style: { left: selection.x - toolbarOffset.x, top: selection.y - toolbarOffset.y },
+              },
               h(
                 'button',
                 { type: 'button', className: 'qsc-tb primary', onMouseDown: (e) => e.preventDefault(), onClick: () => addQuote(selection.text) },
