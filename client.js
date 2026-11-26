@@ -6,7 +6,6 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useMemo, useRef, useState } = React
 
     const API = '/quote-chat/api/'
-    const SIDE_WIDTH_KEY = 'dsh-quote-side-chat.sideWidth'
 
     /* ------------------------------------------------------------------ */
     /* helpers                                                             */
@@ -57,16 +56,6 @@ window.__ModuleLoader__.load({
 
     function uid() {
       return `q${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`
-    }
-
-    function savedSideWidth() {
-      try {
-        const raw = window.localStorage.getItem(SIDE_WIDTH_KEY)
-        const n = raw === null ? NaN : Number(raw)
-        return Number.isFinite(n) && n > 0 ? n : null
-      } catch {
-        return null
-      }
     }
 
     /* ------------------------------------------------------------------ */
