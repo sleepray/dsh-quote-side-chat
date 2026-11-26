@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Quote side chat",
+    "description": "Select text in a conversation to quote it into a tray above the composer, reply to each quote inline, then send them all in one message. A side chat keeps working while the main turn runs.",
+    "detail": "docs/DETAIL.md"
+  }
+}

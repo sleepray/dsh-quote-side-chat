@@ -1,0 +1,4 @@
+- insert:
+    - id: quote-side-chat
+      name: dsh-quote-side-chat
+      config: {}
