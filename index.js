@@ -202,6 +202,22 @@ export function apply(ctx) {
     void watchTurn(agent, sessionId)
   }
 
+  /**
+   * 让侧聊的团队模式和主对话一致。
+   * 团队模式会往系统提示里加一段说明、往工具列表里加团队工具；分叉出的会话不继承这个状态，
+   * 两边请求开头就不一样，主对话的提示缓存整段失效（实测 37 万 token 的会话首问要 47 秒）。
+   */
+  const matchTeamMode = async (parent, child) => {
+    const teams = ctx.get('agentTeams')
+    if (typeof teams?.isEnabled !== 'function' || typeof teams?.setEnabled !== 'function') return
+    try {
+      const want = teams.isEnabled(parent)
+      if (teams.isEnabled(child) !== want) await teams.setEnabled(child, want)
+    } catch {
+      /* 团队服务不可用时只是缓存命中率低一些，不影响侧聊本身 */
+    }
+  }
+
   /** 从主对话最近一个已完成回合处分叉出一个隐藏的侧聊会话。 */
   const forkFrom = async (parentSessionId) => {
     const parent = ctx.agents.get(parentSessionId)
@@ -212,6 +228,7 @@ export function apply(ctx) {
     FORKS.set(childId, { parentSessionId, forkedAt })
     const agent = ctx.agents.get(childId)
     if (agent === undefined) throw new Error('侧聊会话分叉后没有加载成功')
+    await matchTeamMode(parent, agent)
     return { parent, childId, agent }
   }
 

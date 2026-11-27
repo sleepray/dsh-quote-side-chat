@@ -124,7 +124,7 @@ window.__ModuleLoader__.load({
       side_modelFollowNamed: '跟随主对话（{name}）',
       side_effort: '推理',
       side_effortDefault: '默认',
-      side_modelTitle: '侧聊用的模型，不影响主对话和全局默认',
+      side_modelTitle: '侧聊用的模型，不影响主对话和全局默认。换成和主对话不同的模型或推理等级后，用不上主对话的提示缓存，长对话的第一问会明显变慢',
     }
 
     const en = {
@@ -206,7 +206,7 @@ window.__ModuleLoader__.load({
       side_modelFollowNamed: 'Follow main chat ({name})',
       side_effort: 'Reasoning',
       side_effortDefault: 'Default',
-      side_modelTitle: 'Model for the side chat only; the main chat and global default stay unchanged',
+      side_modelTitle: 'Model for the side chat only; the main chat and global default stay unchanged. A model or reasoning level different from the main chat cannot reuse its prompt cache, so the first question in a long chat gets much slower',
     }
 
     function format(template, params) {
@@ -1634,6 +1634,7 @@ window.__ModuleLoader__.load({
               className: 'qsc-select effort',
               value: side.effort,
               'aria-label': tr('side_effort'),
+              title: tr('side_modelTitle'),
               onChange: (e) => patchSide(sessionId, { effort: e.target.value }),
             },
               h('option', { value: '' }, `${tr('side_effort')}：${defaultLabel}`),
