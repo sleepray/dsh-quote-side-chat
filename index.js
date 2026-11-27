@@ -395,6 +395,18 @@ export function apply(ctx) {
     FORKS.set(childId, { parentSessionId, forkedAt })
     const agent = ctx.agents.get(childId)
     if (agent === undefined) throw new Error('侧聊会话分叉后没有加载成功')
+    // 侧聊会话在回答期间会被临时解档、出现在会话列表里；给它一个能认出来的名字，
+    // 免得和主会话重名、看起来像多出来的一份。
+    try {
+      const titles = ctx.get('sessionTitle')
+      if (typeof titles?.rename === 'function') {
+        const mainTitle = parent?.session?.header?.title
+        const label = typeof mainTitle === 'string' && mainTitle.trim() !== '' ? `边聊 · ${mainTitle.trim()}` : '边聊'
+        titles.rename(agent.session, label)
+      }
+    } catch {
+      /* 改名失败不影响侧聊本身 */
+    }
     await matchTeamMode(parent, agent)
     return { parent, childId, agent }
   }
