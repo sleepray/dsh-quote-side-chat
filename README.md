@@ -24,12 +24,18 @@ sidebar keeps working next to the main turn.
   usual. A "Quotes N · Replies M" chip appears in the composer toolbar.
 - **Paired rendering.** Sent messages show each quote as a block with its reply
   underneath; clicking a block jumps back to the original text.
-- **Side chat in the right sidebar.** Runs in its own hidden session and never
-  interrupts the main chat. Every answer can be brought back directly or
-  summarized first (the summary lands in the tray automatically). Stop and
-  retry are available.
-- **Look up when needed.** Off by default; when on, the side chat may read
-  workspace files and the main session, read-only.
+- **Side chat in the right sidebar.** Like Claude Code's `/btw`: the side chat
+  is a hidden fork of the main chat (host `sessionController.fork`), so it sees
+  the whole conversation up to the latest finished turn and never interrupts
+  it. When the main chat finishes a new turn, the next side question re-forks
+  automatically; earlier side answers stay above a divider. Every answer can be
+  brought back directly or summarized first (the summary lands in the tray
+  automatically). Stop and retry are available.
+- **Model and reasoning effort.** Follows the main chat by default; pick
+  another model or reasoning level for the side chat only. The main chat and
+  the global default model are not changed.
+- **Look up when needed.** Off by default (no tools); when on, the side chat
+  may read workspace files, read-only.
 - **Theme and locale aware.** Colors come from `--dsw-alias-*` tokens; UI copy
   ships in Chinese and English.
 
@@ -51,7 +57,7 @@ only updates the browser half.
 | Reply to one quote | Type in the box under that quote (`Enter` = newline) |
 | Move between reply boxes | `Tab` / `⇧Tab`; `Tab` on the last one returns to the composer |
 | Send everything | Enter / send button in the composer, `⌘↵` in a reply box, or the tray footer link |
-| Ask in the side chat | Select text → *Ask in side chat*; the selection plus surrounding text from its message (up to ~2000 chars) goes along as background |
+| Ask in the side chat | Select text → *Ask in side chat*; the selection is attached as context |
 | Bring an answer back | *Bring back* / *Summarize & bring back* under the answer, or select part of it |
 
 ## Limitations
@@ -59,8 +65,11 @@ only updates the browser half.
 - Taking over Enter relies on the host composer's `data-composer-card` marker;
   if that changes, use the tray footer link to send.
 - Only one plugin's selection toolbar shows per selection (host registry order).
-- Side sessions stay archived except while a turn runs; after a host restart a
-  new side session is started automatically.
+- Side sessions stay archived except while a turn runs, so a forked copy of the
+  main chat may briefly show in the session list during a side turn. After a
+  host restart the next question re-forks; earlier answers are read from disk.
+- Each side question carries the full main-chat context; prompt caching keeps
+  the cost low, but very long chats take longer to start answering.
 - With lookup off, "no tools" is a prompt instruction, not a permission rule.
 - Side-chat answers appear when the turn finishes; they are not streamed.
 

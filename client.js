@@ -107,12 +107,16 @@ window.__ModuleLoader__.load({
       side_empty: '主对话在跑的时候，这里可以随便问，答案不会进主对话；想用就「带回」到引用托盘。',
       side_context: '针对主对话里的这段',
       side_removeContext: '移除这段',
-      side_background: '另附所在消息的前后文 · {n} 字',
       side_summaryPrompt: '请把下面这段压缩成 1–3 句要点，方便引用回主对话。只输出要点本身：',
       side_summarizing: '正在摘要，完成后自动带回引用托盘…',
       side_brought: '已带回引用托盘',
-      side_gone: '原侧聊会话已失效，已新开一个（之前的上下文不再保留）',
-      side_hostStale: '插件的 host 侧还是旧版本，没带上前后文。请重启 DeepSeek Harness（刷新窗口只更新浏览器侧）',
+      side_hostStale: '插件的 host 侧还是旧版本（侧聊不会继承主对话）。请重启 DeepSeek Harness，刷新窗口只更新浏览器侧',
+      side_reforked: '以下从主对话的最新内容重新分叉',
+      side_modelFollow: '跟随主对话',
+      side_modelFollowNamed: '跟随主对话（{name}）',
+      side_effort: '推理',
+      side_effortDefault: '默认',
+      side_modelTitle: '侧聊用的模型，不影响主对话和全局默认',
     }
 
     const en = {
@@ -178,12 +182,16 @@ window.__ModuleLoader__.load({
       side_empty: 'Ask anything here while the main turn runs. Answers stay out of the main chat until you bring them back.',
       side_context: 'About this part of the main chat',
       side_removeContext: 'Remove',
-      side_background: 'Plus surrounding text from that message · {n} chars',
       side_summaryPrompt: 'Compress the following into 1–3 key points to quote back into the main chat. Output only the points:',
       side_summarizing: 'Summarizing; it will land in the quote tray when done…',
       side_brought: 'Added to the quote tray',
-      side_gone: 'The previous side session expired; started a new one without its history',
-      side_hostStale: 'The plugin host half is outdated and dropped the surrounding text. Restart DeepSeek Harness (reloading the window only updates the browser half).',
+      side_hostStale: 'The plugin host half is outdated (side chat will not inherit the main chat). Restart DeepSeek Harness; reloading the window only updates the browser half.',
+      side_reforked: 'Re-forked from the latest main chat below',
+      side_modelFollow: 'Follow main chat',
+      side_modelFollowNamed: 'Follow main chat ({name})',
+      side_effort: 'Reasoning',
+      side_effortDefault: 'Default',
+      side_modelTitle: 'Model for the side chat only; the main chat and global default stay unchanged',
     }
 
     function format(template, params) {
@@ -368,51 +376,6 @@ window.__ModuleLoader__.load({
       }
     }
 
-    const BACKGROUND_BEFORE = 600
-    const BACKGROUND_AFTER = 1400
-
-    /**
-     * 取选区所在那条消息里、选区前后的一段正文，作为侧聊的背景。
-     * 只按块（段落 / 列表项 / 标题…）截取，不跨消息；整条不长时直接取整条。
-     * @returns {string | null}
-     */
-    function selectionBackground() {
-      try {
-        const sel = window.getSelection()
-        if (!sel || sel.rangeCount === 0) return null
-        const node = sel.getRangeAt(0).startContainer
-        const element = node.nodeType === 1 ? node : node.parentElement
-        const source = element?.closest('[data-text-interaction-source]')
-        if (!source) return null
-        // 只取最外层的块，避免 li > p 这类嵌套重复计数
-        const blocks = Array.from(source.querySelectorAll(BLOCK_SELECTOR)).filter((block) => {
-          const outer = block.parentElement?.closest(BLOCK_SELECTOR)
-          return !outer || !source.contains(outer)
-        })
-        const texts = blocks.map((block) => block.innerText.trim())
-        if (texts.length === 0) return null
-        const total = texts.reduce((n, t) => n + t.length, 0)
-        if (total <= BACKGROUND_BEFORE + BACKGROUND_AFTER) return texts.filter(Boolean).join('\n')
-        let at = blocks.findIndex((block) => block.contains(element))
-        if (at < 0) at = 0
-        const picked = [texts[at]]
-        let budget = BACKGROUND_BEFORE
-        for (let i = at - 1; i >= 0 && budget > 0; i -= 1) {
-          picked.unshift(texts[i].slice(-budget))
-          budget -= texts[i].length
-        }
-        budget = BACKGROUND_AFTER
-        for (let i = at + 1; i < texts.length && budget > 0; i += 1) {
-          picked.push(texts[i].slice(0, budget))
-          budget -= texts[i].length
-        }
-        const joined = picked.filter(Boolean).join('\n').trim()
-        return joined === '' ? null : joined
-      } catch {
-        return null
-      }
-    }
-
     async function copyText(text) {
       try {
         await navigator.clipboard.writeText(text)
@@ -443,8 +406,11 @@ window.__ModuleLoader__.load({
         lookup: false,
         draft: '',
         context: null,
-        background: null,
         exchanges: [],
+        previous: [],
+        history: [],
+        model: null,
+        effort: '',
         pending: [],
         running: false,
         notice: null,
@@ -471,6 +437,11 @@ window.__ModuleLoader__.load({
             childId: typeof saved.childId === 'string' ? saved.childId : null,
             lookup: saved.lookup === true,
             draft: typeof saved.sideDraft === 'string' ? saved.sideDraft : '',
+            previous: Array.isArray(saved.previous) ? saved.previous.filter((id) => typeof id === 'string') : [],
+            model: saved.model && typeof saved.model.provider === 'string' && typeof saved.model.model === 'string'
+              ? { provider: saved.model.provider, model: saved.model.model }
+              : null,
+            effort: typeof saved.effort === 'string' ? saved.effort : '',
           },
         }
       } catch {
@@ -486,6 +457,9 @@ window.__ModuleLoader__.load({
           childId: state.side.childId,
           lookup: state.side.lookup,
           sideDraft: state.side.draft,
+          previous: state.side.previous,
+          model: state.side.model,
+          effort: state.side.effort,
         }))
       } catch {
         /* 存储不可用时只保留内存状态 */
@@ -557,13 +531,8 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function askInSide(sessionId, selection, background = null) {
-      const context = hasText(selection) ? String(selection).trim() : null
-      // 背景和选区一样时不重复带
-      const extra = context !== null && hasText(background) && String(background).trim() !== context
-        ? String(background).trim()
-        : null
-      patchSide(sessionId, { context, background: extra })
+    function askInSide(sessionId, selection) {
+      patchSide(sessionId, { context: hasText(selection) ? String(selection).trim() : null })
       openSideTab(sessionId)
       window.setTimeout(() => {
         document.querySelector(`[data-qsc-side-input="${CSS.escape(sessionId)}"]`)?.focus()
@@ -587,38 +556,24 @@ window.__ModuleLoader__.load({
         running: true,
         notice: options.autoBring ? tr('side_summarizing') : null,
         autoBring: options.autoBring ? { index: base, source: { kind: 'side', time: Date.now() } } : side.autoBring,
-        pending: [...side.pending, {
-          id: pendingId, question: text, base, time: Date.now(), summary, failed: null, kind: options.kind, background: options.background ?? null,
-        }],
+        pending: [...side.pending, { id: pendingId, question: text, base, time: Date.now(), summary, failed: null, kind: options.kind }],
       }))
-      const { lookup } = getState(sessionId).side
-      let childId = getState(sessionId).side.childId
-      const background = options.background ?? undefined
-      const start = () => call('side.start', { parentSessionId: sessionId, text, lookup, kind: options.kind, background })
+      const { lookup, model, effort } = getState(sessionId).side
+      const oldChild = getState(sessionId).side.childId
+      const body = { parentSessionId: sessionId, text, lookup, kind: options.kind, model: model ?? undefined, effort: effort || undefined }
       let result
-      if (childId === null) {
-        result = await start()
-        if (result.ok) childId = result.value.childId
+      if (oldChild === null) {
+        result = await call('side.start', body)
       } else {
-        result = await call('side.ask', { childId, parentSessionId: sessionId, text, lookup, kind: options.kind, background })
-        if (!result.ok && result.error?.message === 'side-session-gone') {
-          // 侧聊会话随宿主重启失效：新开一个继续问，历史不保留。
-          result = await start()
-          if (result.ok) {
-            childId = result.value.childId
-            patchSide(sessionId, (side) => ({
-              exchanges: [],
-              notice: tr('side_gone'),
-              pending: side.pending.map((p) => ({ ...p, base: 0 })),
-              autoBring: side.autoBring ? { ...side.autoBring, index: 0 } : null,
-            }))
-          }
-        }
+        result = await call('side.ask', { ...body, childId: oldChild })
+        // 宿主重启后侧聊会话不在内存里：重新分叉，旧会话的问答仍从磁盘读出来显示在上面
+        if (!result.ok && result.error?.message === 'side-session-gone') result = await call('side.start', body)
       }
       if (result.ok) {
-        // 旧版 host 不认识 background 字段，会静默丢掉；这里提示用户重启宿主
-        const stale = background !== undefined && !(result.value?.features ?? []).includes('background')
-        patchSide(sessionId, stale ? { childId, notice: tr('side_hostStale') } : { childId })
+        const childId = result.value?.childId ?? oldChild
+        const stale = !(result.value?.features ?? []).includes('fork')
+        if (oldChild !== null && childId !== oldChild) archiveCurrent(sessionId, oldChild, childId)
+        patchSide(sessionId, (side) => ({ childId, notice: stale ? tr('side_hostStale') : side.notice }))
         return
       }
       patchSide(sessionId, (side) => ({
@@ -629,11 +584,61 @@ window.__ModuleLoader__.load({
       }))
     }
 
+    /** 换成新的分叉会话：当前问答挪进历史段，进行中的提问按新会话重新编号。 */
+    function archiveCurrent(sessionId, oldChild, newChild) {
+      patchSide(sessionId, (side) => {
+        const shift = side.exchanges.length
+        return {
+          childId: newChild,
+          previous: [...side.previous.filter((id) => id !== oldChild), oldChild],
+          history: [...side.history.filter((seg) => seg.childId !== oldChild), { childId: oldChild, exchanges: side.exchanges }],
+          exchanges: [],
+          pending: side.pending.map((p) => ({ ...p, base: Math.max(0, p.base - shift) })),
+          autoBring: side.autoBring ? { ...side.autoBring, index: Math.max(0, side.autoBring.index - shift) } : null,
+        }
+      })
+    }
+
+    /** 刷新后把之前分叉会话里的问答各读一次（只读，不轮询）。 */
+    async function loadHistory(sessionId) {
+      const side = getState(sessionId).side
+      const missing = side.previous.filter((id) => !side.history.some((seg) => seg.childId === id))
+      if (missing.length === 0) return
+      const loaded = []
+      for (const childId of missing) {
+        const result = await call('side.state', { childId })
+        loaded.push({ childId, exchanges: result.ok && Array.isArray(result.value?.exchanges) ? result.value.exchanges : [] })
+      }
+      patchSide(sessionId, (s) => {
+        const all = [...s.history, ...loaded.filter((seg) => !s.history.some((x) => x.childId === seg.childId))]
+        return { history: s.previous.map((id) => all.find((seg) => seg.childId === id)).filter(Boolean) }
+      })
+    }
+
+    /** 模型目录全局只拉一次；主对话当前模型按会话拉。 */
+    let modelCatalog = null
+    const modelListeners = new Set()
+    async function loadModels(sessionId) {
+      const result = await call('side.models', { parentSessionId: sessionId })
+      if (!result.ok) return
+      modelCatalog = { groups: result.value?.groups ?? [], main: { ...(modelCatalog?.main ?? {}), [sessionId]: result.value?.main ?? null } }
+      for (const fn of modelListeners) fn()
+    }
+    function useModels() {
+      return useSyncExternalStore(
+        (fn) => {
+          modelListeners.add(fn)
+          return () => modelListeners.delete(fn)
+        },
+        () => modelCatalog,
+      )
+    }
+
     function retryPending(sessionId, pendingId) {
       const item = getState(sessionId).side.pending.find((p) => p.id === pendingId)
       if (!item) return
       patchSide(sessionId, (side) => ({ pending: side.pending.filter((p) => p.id !== pendingId) }))
-      void sendSide(sessionId, item.question, { kind: item.kind, autoBring: item.summary, background: item.background })
+      void sendSide(sessionId, item.question, { kind: item.kind, autoBring: item.summary })
     }
 
     /** 摘要后带回：让侧聊用它继承的模型再压缩一次，完成后自动进托盘。 */
@@ -856,8 +861,20 @@ window.__ModuleLoader__.load({
 .qsc-composer-head b { color: var(--qsc-fg); font-weight: 600; font-size: 12.5px; }
 .qsc-composer-head .qsc-pill { margin-left: auto; }
 .qsc-context { display: flex; gap: 6px; align-items: flex-start; background: var(--qsc-tint); border-left: 2px solid color-mix(in srgb, var(--qsc-accent) 45%, transparent); border-radius: 0 6px 6px 0; padding: 4px 4px 4px 8px; font-size: 12px; color: var(--qsc-fg2); }
-.qsc-context-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.qsc-context-extra { font-size: 11px; color: var(--qsc-fg3); }
+.qsc-composer-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.qsc-composer-foot .qsc-check { margin-left: auto; }
+.qsc-model { display: flex; gap: 6px; min-width: 0; flex: 0 1 auto; }
+.qsc-select {
+  appearance: none; -webkit-appearance: none; font: inherit; font-size: 11.5px; color: var(--qsc-fg2); cursor: pointer;
+  border: 1px solid var(--qsc-line2); border-radius: 999px; background: var(--qsc-bg) no-repeat right 8px center / 8px 5px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 5'%3E%3Cpath d='M1 1l3 3 3-3' fill='none' stroke='%238b929e' stroke-width='1.2'/%3E%3C/svg%3E");
+  padding: 3px 22px 3px 10px; max-width: 190px; text-overflow: ellipsis; white-space: nowrap; overflow: hidden;
+}
+.qsc-select:hover { background-color: var(--qsc-hover); color: var(--qsc-fg); }
+.qsc-select:focus-visible { outline: 2px solid var(--qsc-accent); outline-offset: 1px; }
+.qsc-select.effort { max-width: 130px; }
+.qsc-divider { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--qsc-fg3); margin: 4px 0; }
+.qsc-divider::before, .qsc-divider::after { content: ''; flex: 1; border-top: 1px dashed var(--qsc-line2); }
 .qsc-context .txt { flex: 1 1 auto; min-width: 0; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; white-space: pre-wrap; }
 .qsc-input-row { display: flex; gap: 8px; align-items: flex-end; border: 1px solid var(--qsc-line2); border-radius: 10px; padding: 7px 7px 7px 10px; }
 .qsc-input-row:focus-within { border-color: var(--qsc-accent); box-shadow: 0 0 0 3px var(--qsc-tint2); }
@@ -1173,10 +1190,9 @@ window.__ModuleLoader__.load({
           onMouseDown: keep,
           onClick: () => {
             const text = readText()
-            const background = selectionBackground()
             clearSelection()
             dismiss()
-            askInSide(sessionId, text, background)
+            askInSide(sessionId, text)
           },
         }, tr('tb_ask')),
         h('button', {
@@ -1327,6 +1343,13 @@ window.__ModuleLoader__.load({
         if (side.childId !== null) void refreshSide(sessionId)
       }, [sessionId, side.childId])
       useEffect(() => {
+        void loadHistory(sessionId)
+      }, [sessionId, side.previous.length])
+      const models = useModels()
+      useEffect(() => {
+        void loadModels(sessionId)
+      }, [sessionId, mainRunning])
+      useEffect(() => {
         if (!side.running || side.childId === null) return undefined
         const timer = window.setInterval(() => void refreshSide(sessionId), POLL_MS)
         return () => window.clearInterval(timer)
@@ -1334,7 +1357,7 @@ window.__ModuleLoader__.load({
 
       useLayoutEffect(() => autosize(inputRef.current, 26), [side.draft])
 
-      const total = side.exchanges.length + side.pending.length
+      const total = side.history.reduce((n, seg) => n + seg.exchanges.length, 0) + side.exchanges.length + side.pending.length
       useEffect(() => {
         const node = bodyRef.current
         if (node) node.scrollTop = node.scrollHeight
@@ -1358,9 +1381,8 @@ window.__ModuleLoader__.load({
         const contextBlock = side.context === null
           ? ''
           : `${tr('side_context')}：\n${side.context.split('\n').map((l) => `> ${l}`).join('\n')}\n\n`
-        const background = side.context === null ? null : side.background
-        patchSide(sessionId, { draft: '', context: null, background: null })
-        void sendSide(sessionId, `${contextBlock}${typed}`, { background })
+        patchSide(sessionId, { draft: '', context: null })
+        void sendSide(sessionId, `${contextBlock}${typed}`)
       }
 
       const onBodyMouseUp = () => {
@@ -1403,7 +1425,15 @@ window.__ModuleLoader__.load({
           h('div', { className: 'qsc-side-desc' }, I.info(), tr('side_desc'))),
         h('div', { className: 'qsc-side-body', ref: bodyRef, onMouseUp: onBodyMouseUp, onScroll: () => setSelBar(null) },
           mainRunning ? h('div', { className: 'qsc-banner' }, I.sparkle(), tr('side_banner')) : null,
-          items.length === 0 ? h('div', { className: 'qsc-empty' }, tr('side_empty')) : null,
+          total === 0 ? h('div', { className: 'qsc-empty' }, tr('side_empty')) : null,
+          side.history.map((seg, segIndex) => h(React.Fragment, { key: seg.childId },
+            segIndex > 0 ? h('div', { className: 'qsc-divider' }, tr('side_reforked')) : null,
+            seg.exchanges.map((ex, i) => h(ExchangeCard, {
+              key: `${seg.childId}:${i}`,
+              sessionId,
+              item: { question: ex.question, answer: ex.answer, summary: ex.summary, time: ex.time },
+            })))),
+          side.history.length > 0 && items.length > 0 ? h('div', { className: 'qsc-divider' }, tr('side_reforked')) : null,
           items.map((item) => h(ExchangeCard, { key: item.key, sessionId, item })),
           side.notice ? h('div', { className: 'qsc-side-notice' }, side.notice) : null,
           h('div', { className: 'qsc-composer' },
@@ -1416,12 +1446,8 @@ window.__ModuleLoader__.load({
                 : null),
             side.context !== null
               ? h('div', { className: 'qsc-context' },
-                  h('span', { className: 'qsc-context-body' },
-                    h('span', { className: 'txt' }, side.context),
-                    side.background
-                      ? h('span', { className: 'qsc-context-extra', title: side.background }, tr('side_background', { n: side.background.length }))
-                      : null),
-                  h('button', { type: 'button', className: 'qsc-icon-btn', title: tr('side_removeContext'), 'aria-label': tr('side_removeContext'), onClick: () => patchSide(sessionId, { context: null, background: null }) }, I.close()))
+                  h('span', { className: 'txt' }, side.context),
+                  h('button', { type: 'button', className: 'qsc-icon-btn', title: tr('side_removeContext'), 'aria-label': tr('side_removeContext'), onClick: () => patchSide(sessionId, { context: null }) }, I.close()))
               : null,
             h('div', { className: 'qsc-input-row' },
               h('textarea', {
@@ -1457,9 +1483,11 @@ window.__ModuleLoader__.load({
                     disabled: side.draft.trim() === '' && side.context === null,
                     onClick: submit,
                   }, I.up())),
-            h('label', { className: 'qsc-check', title: tr('side_lookupHint') },
-              h('input', { type: 'checkbox', checked: side.lookup, onChange: (e) => patchSide(sessionId, { lookup: e.target.checked }) }),
-              tr('side_lookup')))),
+            h('div', { className: 'qsc-composer-foot' },
+              h(ModelPicker, { sessionId, side, models }),
+              h('label', { className: 'qsc-check', title: tr('side_lookupHint') },
+                h('input', { type: 'checkbox', checked: side.lookup, onChange: (e) => patchSide(sessionId, { lookup: e.target.checked }) }),
+                tr('side_lookup'))))),
         selBar === null
           ? null
           : h('div', { className: 'qsc-sel-bar', style: { left: selBar.x, top: selBar.y } },
@@ -1475,8 +1503,52 @@ window.__ModuleLoader__.load({
             title: tr('side_reset'),
             'aria-label': tr('side_reset'),
             disabled: side.running,
-            onClick: () => patchSide(sessionId, (s) => ({ ...emptySide(), lookup: s.lookup })),
+            onClick: () => patchSide(sessionId, (s) => ({ ...emptySide(), lookup: s.lookup, model: s.model, effort: s.effort })),
           }, I.newChat())))
+    }
+
+    /** 侧聊的模型与推理等级选择；默认跟随主对话，只作用于侧聊会话。 */
+    function ModelPicker({ sessionId, side, models }) {
+      const groups = models?.groups ?? []
+      const main = models?.main?.[sessionId] ?? null
+      const find = (sel) => {
+        if (!sel) return null
+        const group = groups.find((g) => g.id === sel.provider)
+        return group?.models.find((m) => m.id === sel.model) ?? null
+      }
+      const mainModel = find(main)
+      const active = side.model ? find(side.model) : mainModel
+      const efforts = active?.efforts ?? []
+      const value = side.model ? `${side.model.provider}\u0000${side.model.model}` : ''
+      const mainEffortName = main?.reasoningEffort ? efforts.find((e) => e.id === main.reasoningEffort)?.name ?? main.reasoningEffort : null
+      const defaultLabel = !side.model && mainEffortName ? `${tr('side_effortDefault')}（${mainEffortName}）` : tr('side_effortDefault')
+      return h('div', { className: 'qsc-model', title: tr('side_modelTitle') },
+        h('select', {
+          className: 'qsc-select model',
+          value,
+          disabled: groups.length === 0,
+          onChange: (e) => {
+            const [provider, model] = e.target.value.split('\u0000')
+            const next = e.target.value === '' ? null : { provider, model }
+            const nextModel = find(next ?? main)
+            // 换模型后原来的推理等级可能不受支持，不受支持就回到默认
+            const keep = nextModel?.efforts.some((x) => x.id === side.effort)
+            patchSide(sessionId, { model: next, effort: keep ? side.effort : '' })
+          },
+        },
+          h('option', { value: '' }, mainModel ? tr('side_modelFollowNamed', { name: mainModel.name }) : tr('side_modelFollow')),
+          groups.map((g) => h('optgroup', { key: g.id, label: g.name },
+            g.models.map((m) => h('option', { key: m.id, value: `${g.id}\u0000${m.id}` }, m.name))))),
+        efforts.length > 0
+          ? h('select', {
+              className: 'qsc-select effort',
+              value: side.effort,
+              'aria-label': tr('side_effort'),
+              onChange: (e) => patchSide(sessionId, { effort: e.target.value }),
+            },
+              h('option', { value: '' }, `${tr('side_effort')}：${defaultLabel}`),
+              efforts.map((x) => h('option', { key: x.id, value: x.id }, `${tr('side_effort')}：${x.name}`)))
+          : null)
     }
 
     function SideChatTitle() {

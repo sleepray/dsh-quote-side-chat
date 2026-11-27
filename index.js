@@ -5,36 +5,34 @@
  * 这里只负责边做边聊的侧聊会话。对浏览器暴露一条精确路由：
  *
  *   POST /api/quote-chat   body: { op, ... }
- *     - side.start : 以主对话为父，建一个隐藏的普通会话，并问第一句
- *     - side.ask   : 在已有侧聊里继续问
- *     - side.stop  : 停止侧聊当前这一轮
- *     - side.state : 运行状态 + 已落盘的问答列表（供浏览器轮询）
+ *     - side.models : 宿主模型目录 + 主对话当前模型（供侧聊的模型 / 推理等级选择）
+ *     - side.start  : 从主对话分叉出侧聊会话，并问第一句
+ *     - side.ask    : 在已有侧聊里继续问；主对话有了新的已完成回合时自动重新分叉
+ *     - side.stop   : 停止侧聊当前这一轮
+ *     - side.state  : 运行状态 + 已落盘的问答列表（供浏览器轮询）
  *
- * 侧聊会话沿用 dsh-side-chat-plus 验证过的做法：普通会话（不带 origin: 'subagent'），
- * meta.parentSession 指回主对话，平时归档以免出现在会话列表里，只在回合运行期间解档
+ * 做法与 Claude Code 的 /btw 一致：侧聊继承主对话截至最近一个已完成回合的全部历史
+ * （宿主原生的 sessionController.fork），所以能直接回答「上面那段说的是什么」。
+ * 分叉出的会话平时归档以免出现在会话列表里，只在回合运行期间解档
  * （DSH 拒绝为已归档会话执行模型步骤）。
  */
 
-import { randomUUID } from 'node:crypto'
-
 export const name = 'dsh-quote-side-chat'
 
-export const inject = ['connection', 'agents', 'workspaceRegistry', 'sessionQuery']
+export const inject = ['connection', 'agents', 'workspaceRegistry', 'sessionQuery', 'sessionController']
 
 const ROUTE = '/api/quote-chat'
 
-/**
- * 每条侧聊用户消息前面的说明行，以及可选的「所在消息前后文」块；
- * 读回日志时按这个前缀整体剥掉，只显示用户原话。
- */
-const HEADER_RE = /^〔侧聊[^〕\n]*〕\n\n(?:〔所在消息前后文[^〕\n]*〕\n[\s\S]*?\n〔\/前后文〕\n\n)?/u
-const MAX_BACKGROUND = 4000
+/** 每条侧聊用户消息前面的说明行；读回日志时按这个前缀剥掉，只显示用户原话。 */
+const HEADER_RE = /^〔侧聊[^〕\n]*〕\n\n/u
 
-/** 告诉浏览器侧这个 host 支持哪些可选字段；浏览器侧据此判断 host 是否还是旧版本。 */
-const FEATURES = ['background']
+/** 告诉浏览器侧这个 host 支持哪些能力；浏览器侧据此判断 host 是否还是旧版本。 */
+const FEATURES = ['fork', 'model']
 
 const ARCHIVE_QUEUE = new Map()
 const PENDING_TURNS = new Map()
+/** childId → { parentSessionId, forkedAt }：forkedAt 是分叉时主对话最后一个 turn/end 的 seq。 */
+const FORKS = new Map()
 
 function json(status, body) {
   return Response.json(body, { status, headers: { 'cache-control': 'no-store' } })
@@ -48,7 +46,7 @@ function requireString(payload, key) {
 
 function userMessage(text) {
   return {
-    id: randomUUID(),
+    id: globalThis.crypto.randomUUID(),
     role: 'user',
     content: [{ type: 'text', text }],
     source: { kind: 'user' },
@@ -62,18 +60,15 @@ function sleep(ms) {
 /**
  * 给侧聊消息加上说明行。
  * @param {string} text 用户在侧聊里写的原话
- * @param {{ lookup: boolean, parentSessionId: string, kind?: string, background?: string }} options
- *   background 是浏览器侧截下的、选区所在那条主对话消息的前后文
+ * @param {{ lookup: boolean, kind?: string }} options
  */
-function framed(text, { lookup, parentSessionId, kind, background }) {
+function framed(text, { lookup, kind }) {
   const tag = kind === 'summary' ? '侧聊·摘要' : '侧聊'
+  const base = '从这里开始是用户在主对话旁边开的侧聊：上面的历史就是主对话，侧聊里的回答不会进入主对话，也不要继续执行主对话里的任务。'
   const rule = lookup
-    ? `这是用户在主对话旁边开的独立侧聊，回答不会进入主对话。需要时可以只读查看当前工作区文件，或参考主会话 @[主会话](dsh-session:${parentSessionId})；不要修改任何文件，回答尽量简洁。`
-    : '这是用户在主对话旁边开的独立侧聊，回答不会进入主对话。本轮不要调用任何工具，只根据下面的内容直接、简洁地回答。'
-  const extra = typeof background === 'string' && background.trim() !== ''
-    ? `〔所在消息前后文（主对话原文片段，仅供理解提问）〕\n${background.trim().slice(0, MAX_BACKGROUND)}\n〔/前后文〕\n\n`
-    : ''
-  return `〔${tag}：${rule}〕\n\n${extra}${text}`
+    ? `${base}需要时可以只读查看工作区文件，不要修改任何文件；回答尽量简洁。`
+    : `${base}本轮不要调用任何工具，只根据已有的对话内容直接、简洁地回答。`
+  return `〔${tag}：${rule}〕\n\n${text}`
 }
 
 function textOf(content) {
@@ -91,6 +86,39 @@ function queueArchive(sessionId, op) {
   const next = previous.then(op, op)
   ARCHIVE_QUEUE.set(sessionId, next.then(() => {}, () => {}))
   return next
+}
+
+/** 主对话最后一个 turn/end 的 seq；从日志尾部往前找，不读整份日志。 */
+function lastTurnEnd(agent) {
+  const session = agent?.session
+  if (typeof session?.eventAt !== 'function') return undefined
+  for (let seq = Number(session.seq) - 1; seq >= 0; seq -= 1) {
+    if (session.eventAt(seq)?.type === 'turn/end') return seq
+  }
+  return undefined
+}
+
+/** 把「问 → 答」从侧聊自己的事件里读出来；答取两条提问之间最后一段非空助手文本。 */
+function exchangesFrom(events) {
+  const exchanges = []
+  for (const event of events) {
+    if (event?.type === 'user/message') {
+      // 宿主注入的运行时上下文也是 user/message，但 source.kind 不是 'user'，不算提问。
+      if (event.data?.source?.kind !== 'user') continue
+      const raw = textOf(event.data?.content)
+      if (!raw.startsWith('〔侧聊')) continue
+      exchanges.push({
+        question: raw.replace(HEADER_RE, ''),
+        answer: '',
+        summary: raw.startsWith('〔侧聊·摘要'),
+        time: typeof event.time === 'number' ? event.time : undefined,
+      })
+    } else if (event?.type === 'assistant/message' && exchanges.length > 0) {
+      const text = textOf(event.data?.message?.content)
+      if (text !== '') exchanges[exchanges.length - 1].answer = text
+    }
+  }
+  return exchanges
 }
 
 export function apply(ctx) {
@@ -122,10 +150,28 @@ export function apply(ctx) {
     }
   }
 
-  const deliverToSide = async (agent, sessionId, text) => {
+  /**
+   * 决定侧聊这一轮用的模型：用户选了就用用户的，否则跟随主对话当前模型；推理等级可单独覆盖。
+   * @param {object | undefined} parent 主对话 agent
+   * @param {object} payload 浏览器传来的 { model?: { provider, model }, effort? }
+   */
+  const pickModel = (parent, payload) => {
+    const main = parent?.model?.current?.()
+    const chosen = payload?.model
+    const base = typeof chosen?.provider === 'string' && typeof chosen?.model === 'string'
+      ? { provider: chosen.provider, model: chosen.model }
+      : main === undefined ? undefined : { provider: main.provider, model: main.model, reasoningEffort: main.reasoningEffort }
+    if (base === undefined) return undefined
+    const effort = typeof payload?.effort === 'string' && payload.effort !== '' ? payload.effort : base.reasoningEffort
+    return effort === undefined ? { provider: base.provider, model: base.model } : { ...base, reasoningEffort: effort }
+  }
+
+  const deliverToSide = async (agent, sessionId, text, selection) => {
     PENDING_TURNS.set(sessionId, (PENDING_TURNS.get(sessionId) ?? 0) + 1)
     await unarchiveSide(sessionId)
     try {
+      // 直接作用在侧聊会话上；不走 sessionController.selectModel，它会顺带改掉全局默认模型。
+      if (selection !== undefined) agent.model.select(selection)
       agent.followup(userMessage(text))
     } catch (error) {
       settleTurn(sessionId)
@@ -134,58 +180,51 @@ export function apply(ctx) {
     void watchTurn(agent, sessionId)
   }
 
-  /** 从会话日志里读出「问 → 答」列表；答取两条用户消息之间最后一段非空助手文本。 */
-  const readExchanges = async (sessionId) => {
-    const read = await ctx.sessionQuery.readSession(sessionId)
-    const exchanges = []
-    for (const event of read?.events ?? []) {
-      if (event?.type === 'user/message') {
-        // 宿主注入的运行时上下文也是 user/message，但 source.kind 不是 'user'，不算侧聊里的提问。
-        if (event.data?.source?.kind !== 'user') continue
-        const raw = textOf(event.data?.content)
-        const summary = raw.startsWith('〔侧聊·摘要')
-        exchanges.push({
-          question: raw.replace(HEADER_RE, ''),
-          answer: '',
-          summary,
-          time: typeof event.time === 'number' ? event.time : undefined,
-        })
-      } else if (event?.type === 'assistant/message' && exchanges.length > 0) {
-        const text = textOf(event.data?.message?.content)
-        if (text !== '') exchanges[exchanges.length - 1].answer = text
-      }
-    }
-    return exchanges
+  /** 从主对话最近一个已完成回合处分叉出一个隐藏的侧聊会话。 */
+  const forkFrom = async (parentSessionId) => {
+    const parent = ctx.agents.get(parentSessionId)
+    if (parent === undefined) throw new Error('主对话当前未加载，先在主对话里发一句再试')
+    const forkedAt = lastTurnEnd(parent)
+    const { sessionId: childId } = await ctx.sessionController.fork({ sessionId: parentSessionId })
+    await archiveSide(childId)
+    FORKS.set(childId, { parentSessionId, forkedAt })
+    const agent = ctx.agents.get(childId)
+    if (agent === undefined) throw new Error('侧聊会话分叉后没有加载成功')
+    return { parent, childId, agent }
   }
 
-  const parentCwd = (parent) => {
-    const header = parent?.session?.header
-    return header?.cwd ?? header?.meta?.cwd
+  const readExchanges = async (childId) => {
+    const own = ctx.agents.get(childId)?.session?.ownEvents?.()
+    if (Array.isArray(own)) return exchangesFrom(own)
+    // 会话没加载（比如宿主重启后）：从磁盘读，跳过分叉时继承的主对话历史
+    const read = await ctx.sessionQuery.readSession(childId)
+    const events = read?.events ?? []
+    return exchangesFrom(events.slice(Number(read?.inheritedEventCount ?? 0)))
   }
 
   const ops = {
+    async 'side.models'(payload) {
+      const parentSessionId = requireString(payload, 'parentSessionId')
+      const catalog = await ctx.sessionController.modelCatalog()
+      const groups = (catalog?.groups ?? []).map((group) => ({
+        id: group.id,
+        name: group.name,
+        models: (group.models ?? []).map((model) => ({
+          id: model.id,
+          name: model.name,
+          efforts: (model.reasoning?.efforts ?? []).map((effort) => ({ id: effort.id, name: effort.name })),
+          defaultEffort: model.reasoning?.defaultEffort,
+        })),
+      }))
+      const main = ctx.agents.get(parentSessionId)?.model?.current?.() ?? catalog?.default
+      return { groups, main: main === undefined ? null : { ...main } }
+    },
+
     async 'side.start'(payload) {
       const parentSessionId = requireString(payload, 'parentSessionId')
       const text = requireString(payload, 'text')
-      const parent = ctx.agents.get(parentSessionId)
-      if (parent === undefined) throw new Error('主对话当前未加载，先在主对话里发一句再试')
-
-      const selected = parent.model?.current?.()
-      const cwd = parentCwd(parent)
-      const childId = `quote-chat-${randomUUID()}`
-      const handle = await ctx.agents.create({
-        sessionId: childId,
-        meta: { parentSession: parentSessionId, ...(cwd === undefined ? {} : { cwd }) },
-        agentOptions: {
-          ...(selected?.provider === undefined ? {} : { provider: selected.provider }),
-          ...(selected?.model === undefined ? {} : { model: selected.model }),
-          ...(selected?.reasoningEffort === undefined ? {} : { reasoningEffort: selected.reasoningEffort }),
-        },
-      })
-      await archiveSide(childId)
-      await deliverToSide(handle.agent, childId, framed(text, {
-        lookup: payload?.lookup === true, parentSessionId, kind: payload?.kind, background: payload?.background,
-      }))
+      const { parent, childId, agent } = await forkFrom(parentSessionId)
+      await deliverToSide(agent, childId, framed(text, { lookup: payload?.lookup === true, kind: payload?.kind }), pickModel(parent, payload))
       return { childId, features: FEATURES }
     },
 
@@ -193,12 +232,21 @@ export function apply(ctx) {
       const childId = requireString(payload, 'childId')
       const parentSessionId = requireString(payload, 'parentSessionId')
       const text = requireString(payload, 'text')
+      const message = framed(text, { lookup: payload?.lookup === true, kind: payload?.kind })
       const agent = ctx.agents.get(childId)
       if (agent === undefined) throw new Error('side-session-gone')
-      await deliverToSide(agent, childId, framed(text, {
-        lookup: payload?.lookup === true, parentSessionId, kind: payload?.kind, background: payload?.background,
-      }))
-      return { accepted: true, features: FEATURES }
+      const parent = ctx.agents.get(parentSessionId)
+      const fork = FORKS.get(childId)
+      const latest = lastTurnEnd(parent)
+      // 主对话又完成了新回合：重新分叉，让侧聊看到最新内容（旧侧聊的问答由浏览器侧保留显示）
+      const stale = fork !== undefined && latest !== undefined && (fork.forkedAt === undefined || latest > fork.forkedAt)
+      if (stale && agent.status !== 'running' && (PENDING_TURNS.get(childId) ?? 0) === 0) {
+        const next = await forkFrom(parentSessionId)
+        await deliverToSide(next.agent, next.childId, message, pickModel(next.parent, payload))
+        return { childId: next.childId, reforked: true, features: FEATURES }
+      }
+      await deliverToSide(agent, childId, message, pickModel(parent, payload))
+      return { childId, reforked: false, features: FEATURES }
     },
 
     async 'side.stop'(payload) {
@@ -218,7 +266,8 @@ export function apply(ctx) {
       } catch {
         /* 日志暂时读不到时只报运行状态，不让轮询失败 */
       }
-      return { live: agent !== undefined, running, exchanges }
+      const model = agent?.model?.current?.()
+      return { live: agent !== undefined, running, exchanges, model: model === undefined ? null : { ...model } }
     },
   }
 
