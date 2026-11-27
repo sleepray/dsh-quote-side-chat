@@ -18,6 +18,8 @@
  * （DSH 拒绝为已归档会话执行模型步骤）。
  */
 
+import { createHash } from 'node:crypto'
+
 export const name = 'dsh-quote-side-chat'
 
 export const inject = ['connection', 'agents', 'workspaceRegistry', 'sessionQuery', 'sessionController']
@@ -36,6 +38,54 @@ const PENDING_TURNS = new Map()
 const FORKS = new Map()
 /** childId → 正在生成的这一段：{ attemptId, text, reasoning }；生成结束（落盘）后删除。 */
 const LIVE = new Map()
+
+/*
+ * 缓存路由：让侧聊请求落到主对话所在的上游机器。
+ *
+ * 有的上游按「会话」把请求钉在某台机器上，提示缓存只存在那台机器上：
+ *   - OpenCode Go 看请求头 x-opencode-session；dsh-opencode-go 直接填 DSH 会话 id，
+ *     同一个值还会作为请求体里的 prompt_cache_key 发出。
+ * 分叉出的侧聊是新会话 id，会被分到别的机器，主对话几十万 token 的缓存一点都用不上。
+ * 这里只在「值恰好等于某个侧聊会话 id、且侧聊和主对话用同一个模型」时换成主对话的值，
+ * 其余请求一律原样放行；不发这类路由信息的 provider（DeepSeek 官方、Anthropic 等）完全不受影响。
+ */
+const ROUTING_HEADERS = ['x-opencode-session']
+/** 和 dsh-opencode-go 的 opencodeSessionValue 一致：普通字符原样发出，否则加前缀后哈希。 */
+const GO_SESSION_PREFIX = 'dsh-go-session-v1-'
+function goSessionValue(sessionId) {
+  if (!/[^\x21-\x7e]/.test(sessionId) && !sessionId.startsWith(GO_SESSION_PREFIX)) return sessionId
+  return GO_SESSION_PREFIX + createHash('sha256').update(sessionId, 'utf16le').digest('base64url')
+}
+/** 侧聊发出的路由值 → 应换成的主对话路由值；只登记和主对话同模型的侧聊。 */
+const PINS = new Map()
+/** 主对话会话 id → 它最近一次经 pi-ai 发出的路由值（含 router 插件改写后的值）。 */
+const PI_ROUTES = new Map()
+
+/** 改写一组请求头；返回新的 Headers，没有要改的返回 undefined。 */
+function pinnedHeaders(raw) {
+  if (PINS.size === 0 || raw === undefined || raw === null) return undefined
+  const headers = new Headers(raw)
+  let changed = false
+  for (const name of ROUTING_HEADERS) {
+    const value = headers.get(name)
+    const target = value === null ? undefined : PINS.get(value)
+    if (target !== undefined) {
+      headers.set(name, target)
+      changed = true
+    }
+  }
+  return changed ? headers : undefined
+}
+
+/** 改写请求体里的 prompt_cache_key（只认 JSON 字符串里这个精确字段）。 */
+function pinnedBody(body) {
+  if (PINS.size === 0 || typeof body !== 'string' || !body.includes('"prompt_cache_key"')) return undefined
+  let next = body
+  for (const [from, to] of PINS) {
+    next = next.split(`"prompt_cache_key":${JSON.stringify(from)}`).join(`"prompt_cache_key":${JSON.stringify(to)}`)
+  }
+  return next === body ? undefined : next
+}
 
 function json(status, body) {
   return Response.json(body, { status, headers: { 'cache-control': 'no-store' } })
@@ -119,6 +169,11 @@ function exchangesFrom(events) {
     } else if (event?.type === 'assistant/message' && exchanges.length > 0) {
       const text = textOf(event.data?.message?.content)
       if (text !== '') exchanges[exchanges.length - 1].answer = text
+    } else if (event?.type === 'turn/end' && event.data?.reason?.kind === 'error' && exchanges.length > 0) {
+      // 模型报错（如账号没开这个模型的权限）时把原因带给浏览器，而不是只显示「没有回答」
+      const last = exchanges[exchanges.length - 1]
+      const message = event.data.reason.error?.message
+      if (last.answer === '' && typeof message === 'string') last.error = message.slice(0, 400)
     }
   }
   return exchanges
@@ -143,6 +198,80 @@ export function apply(ctx) {
       live.reasoning += frame.chunk.text.length
     }
   }, { global: true })
+
+  // dsh-opencode-go 这类自带适配器的 provider 每次请求时才取全局 fetch；在这里包一层，
+  // 只改写命中 PINS 的请求，出任何错都退回原样请求。插件停用时还原。
+  ctx.effect(() => {
+    const original = globalThis.fetch
+    if (typeof original !== 'function') return () => {}
+    const wrapped = function qscPinnedFetch(input, init) {
+      try {
+        if (PINS.size > 0) {
+          const headers = pinnedHeaders(init?.headers ?? (input instanceof Request ? input.headers : undefined))
+          const body = pinnedBody(init?.body)
+          if (headers !== undefined || body !== undefined) {
+            if (init?.headers === undefined && input instanceof Request && headers !== undefined) {
+              input = new Request(input, { headers })
+              if (body !== undefined) init = { ...init, body }
+            } else {
+              init = { ...init, ...(headers === undefined ? {} : { headers }), ...(body === undefined ? {} : { body }) }
+            }
+          }
+        }
+      } catch {
+        /* 改写失败就按原请求发 */
+      }
+      return original.call(this, input, init)
+    }
+    globalThis.fetch = wrapped
+    return () => {
+      if (globalThis.fetch === wrapped) globalThis.fetch = original
+    }
+  }, 'quote-side-chat: pin side requests to the main chat route')
+
+  // 宿主内置 pi-ai 的 provider（含 dsh-opencode-go-router 改写后的 ses_… 值）：
+  // 先 next() 让其他插件处理完，记下主对话最终发出的值，侧聊请求换成它。
+  ctx.on('llm-pi-ai/request-headers', (request, headers, next) => {
+    const out = next() ?? headers
+    try {
+      const id = request?.sessionId
+      if (id === undefined || request?.purpose !== undefined) return out
+      const fork = FORKS.get(id)
+      if (fork === undefined) {
+        for (const name of ROUTING_HEADERS) {
+          const value = out.get(name)
+          if (value) PI_ROUTES.set(`${id}\u0000${name}`, value)
+        }
+        return out
+      }
+      if (!fork.sameModel) return out
+      for (const name of ROUTING_HEADERS) {
+        const value = PI_ROUTES.get(`${fork.parentSessionId}\u0000${name}`)
+        if (value) out.set(name, value)
+      }
+    } catch {
+      /* 不影响请求本身 */
+    }
+    return out
+  })
+
+  /** 登记或撤销一个侧聊的路由改写：只有和主对话同 provider、同模型时才共享缓存路由。 */
+  const updatePin = (childId, parent, selection) => {
+    const fork = FORKS.get(childId)
+    if (fork === undefined) return
+    const main = parent?.model?.current?.()
+    const sameModel = main !== undefined && (selection === undefined
+      || (selection.provider === main.provider && selection.model === main.model))
+    fork.sameModel = sameModel
+    const from = goSessionValue(childId)
+    if (sameModel) {
+      PINS.set(childId, fork.parentSessionId)
+      PINS.set(from, goSessionValue(fork.parentSessionId))
+    } else {
+      PINS.delete(childId)
+      PINS.delete(from)
+    }
+  }
 
   const archiveSide = (sessionId) =>
     queueArchive(sessionId, () => ctx.workspaceRegistry.archiveSession(sessionId)).catch(() => {})
@@ -188,7 +317,8 @@ export function apply(ctx) {
     return effort === undefined ? { provider: base.provider, model: base.model } : { ...base, reasoningEffort: effort }
   }
 
-  const deliverToSide = async (agent, sessionId, text, selection) => {
+  const deliverToSide = async (agent, sessionId, text, selection, parent) => {
+    updatePin(sessionId, parent, selection)
     PENDING_TURNS.set(sessionId, (PENDING_TURNS.get(sessionId) ?? 0) + 1)
     await unarchiveSide(sessionId)
     try {
@@ -270,7 +400,7 @@ export function apply(ctx) {
       const parentSessionId = requireString(payload, 'parentSessionId')
       const text = requireString(payload, 'text')
       const { parent, childId, agent } = await forkFrom(parentSessionId)
-      await deliverToSide(agent, childId, framed(text, { lookup: payload?.lookup === true, kind: payload?.kind }), pickModel(parent, payload))
+      await deliverToSide(agent, childId, framed(text, { lookup: payload?.lookup === true, kind: payload?.kind }), pickModel(parent, payload), parent)
       return { childId, features: FEATURES }
     },
 
@@ -288,10 +418,10 @@ export function apply(ctx) {
       const stale = fork !== undefined && latest !== undefined && (fork.forkedAt === undefined || latest > fork.forkedAt)
       if (stale && agent.status !== 'running' && (PENDING_TURNS.get(childId) ?? 0) === 0) {
         const next = await forkFrom(parentSessionId)
-        await deliverToSide(next.agent, next.childId, message, pickModel(next.parent, payload))
+        await deliverToSide(next.agent, next.childId, message, pickModel(next.parent, payload), next.parent)
         return { childId: next.childId, reforked: true, features: FEATURES }
       }
-      await deliverToSide(agent, childId, message, pickModel(parent, payload))
+      await deliverToSide(agent, childId, message, pickModel(parent, payload), parent)
       return { childId, reforked: false, features: FEATURES }
     },
 

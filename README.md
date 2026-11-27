@@ -68,8 +68,20 @@ only updates the browser half.
 - Side sessions stay archived except while a turn runs, so a forked copy of the
   main chat may briefly show in the session list during a side turn. After a
   host restart the next question re-forks; earlier answers are read from disk.
-- Each side question carries the full main-chat context; prompt caching keeps
-  the cost low, but very long chats take longer to start answering.
+- Each side question carries the full main-chat context and relies on the main
+  chat's prompt cache to be fast. The plugin keeps the fork's Agent Team mode in
+  sync (same system prompt and tools), and pins side requests to the main
+  chat's upstream route: OpenCode Go routes by `x-opencode-session` (also sent
+  as `prompt_cache_key`), so a host-side wrapper around global `fetch` swaps the
+  side session's value for the main chat's — only when the value equals a side
+  session id and both use the same model; everything else passes through, and
+  the wrapper is removed when the plugin stops. Built-in pi-ai providers
+  (including `dsh-opencode-go-router`) get the same via the
+  `llm-pi-ai/request-headers` hook (not yet tested end to end).
+- A side model or reasoning level different from the main chat cannot reuse
+  its cache; no route pinning is done for a different model.
+- Plugins that put changing content in the system prompt (e.g. the current
+  search mode of `dsh-free-search`) invalidate the main chat's cache too.
 - With lookup off, "no tools" is a prompt instruction, not a permission rule.
 - Side-chat answers stream in through ~0.5 s polling, so they arrive in small
   bursts rather than token by token.

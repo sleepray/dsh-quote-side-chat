@@ -1391,7 +1391,7 @@ window.__ModuleLoader__.load({
               : null,
         h('div', { className: 'qsc-card-actions' },
           item.failed
-            ? h('button', { type: 'button', className: 'qsc-act primary', onClick: () => retryPending(sessionId, item.pendingId) }, tr('side_retry'))
+            ? h('button', { type: 'button', className: 'qsc-act primary', onClick: () => (item.pendingId ? retryPending(sessionId, item.pendingId) : void sendSide(sessionId, item.question)) }, tr('side_retry'))
             : null,
           done ? h('button', { type: 'button', className: 'qsc-act primary', onClick: () => addQuote(sessionId, item.answer, { kind: 'side', time: item.time }) }, I.bring(), tr('side_bring')) : null,
           done && !item.summary ? h('button', { type: 'button', className: 'qsc-act', onClick: () => summarizeBack(sessionId, item.answer) }, tr('side_summary')) : null,
@@ -1449,7 +1449,8 @@ window.__ModuleLoader__.load({
         answer: ex.answer,
         summary: ex.summary,
         time: ex.time,
-        answering: index === side.exchanges.length - 1 && side.running && !ex.answer && side.pending.length === 0,
+        failed: ex.error ?? null,
+        answering: index === side.exchanges.length - 1 && side.running && !ex.answer && !ex.error && side.pending.length === 0,
       }))
       for (const p of side.pending) {
         items.push({ key: p.id, pendingId: p.id, question: p.question, answer: '', summary: p.summary, time: p.time, phase: p.phase, answering: p.failed === null, failed: p.failed })
@@ -1514,7 +1515,7 @@ window.__ModuleLoader__.load({
             seg.exchanges.map((ex, i) => h(ExchangeCard, {
               key: `${seg.childId}:${i}`,
               sessionId,
-              item: { question: ex.question, answer: ex.answer, summary: ex.summary, time: ex.time },
+              item: { question: ex.question, answer: ex.answer, summary: ex.summary, time: ex.time, failed: ex.error ?? null },
             })))),
           side.history.length > 0 && items.length > 0 ? h('div', { className: 'qsc-divider' }, tr('side_reforked')) : null,
           items.map((item) => h(ExchangeCard, { key: item.key, sessionId, item })),
