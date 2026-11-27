@@ -6,6 +6,7 @@
  *
  *   POST /api/quote-chat   body: { op, ... }
  *     - side.models : 宿主模型目录 + 主对话当前模型（供侧聊的模型 / 推理等级选择）
+ *     - side.prepare: 先从主对话分叉出侧聊会话（用户打字时预热），不发消息
  *     - side.start  : 从主对话分叉出侧聊会话，并问第一句
  *     - side.ask    : 在已有侧聊里继续问；主对话有了新的已完成回合时自动重新分叉
  *     - side.stop   : 停止侧聊当前这一轮
@@ -218,6 +219,13 @@ export function apply(ctx) {
       }))
       const main = ctx.agents.get(parentSessionId)?.model?.current?.() ?? catalog?.default
       return { groups, main: main === undefined ? null : { ...main } }
+    },
+
+    /** 预分叉：用户还在打字时先把主对话分叉好，不发消息。 */
+    async 'side.prepare'(payload) {
+      const parentSessionId = requireString(payload, 'parentSessionId')
+      const { childId } = await forkFrom(parentSessionId)
+      return { childId, features: FEATURES }
     },
 
     async 'side.start'(payload) {

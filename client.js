@@ -87,6 +87,12 @@ window.__ModuleLoader__.load({
       side_ask: '问',
       side_answered: '已回复',
       side_answering: '回答中',
+      side_phaseForking: '正在从主对话分叉侧聊…（对话越长越久）',
+      side_phaseSending: '正在发送…',
+      side_phaseThinking: '模型正在阅读主对话并思考…',
+      side_elapsed: '{n} 秒',
+      side_preparing: '准备中',
+      side_modelLoading: '正在读取模型列表…',
       side_failed: '失败',
       side_noAnswer: '没有回答',
       side_summary: '摘要后带回',
@@ -162,6 +168,12 @@ window.__ModuleLoader__.load({
       side_ask: 'Q',
       side_answered: 'Answered',
       side_answering: 'Answering',
+      side_phaseForking: 'Forking the main chat… (longer chats take longer)',
+      side_phaseSending: 'Sending…',
+      side_phaseThinking: 'The model is reading the main chat and thinking…',
+      side_elapsed: '{n}s',
+      side_preparing: 'Preparing',
+      side_modelLoading: 'Loading models…',
       side_failed: 'Failed',
       side_noAnswer: 'No answer',
       side_summary: 'Summarize & bring back',
@@ -411,6 +423,7 @@ window.__ModuleLoader__.load({
         history: [],
         model: null,
         effort: '',
+        preparing: null,
         pending: [],
         running: false,
         notice: null,
@@ -533,6 +546,7 @@ window.__ModuleLoader__.load({
 
     function askInSide(sessionId, selection) {
       patchSide(sessionId, { context: hasText(selection) ? String(selection).trim() : null })
+      prepareSide(sessionId)
       openSideTab(sessionId)
       window.setTimeout(() => {
         document.querySelector(`[data-qsc-side-input="${CSS.escape(sessionId)}"]`)?.focus()
@@ -556,8 +570,14 @@ window.__ModuleLoader__.load({
         running: true,
         notice: options.autoBring ? tr('side_summarizing') : null,
         autoBring: options.autoBring ? { index: base, source: { kind: 'side', time: Date.now() } } : side.autoBring,
-        pending: [...side.pending, { id: pendingId, question: text, base, time: Date.now(), summary, failed: null, kind: options.kind }],
+        pending: [...side.pending, {
+          id: pendingId, question: text, base, time: Date.now(), summary, failed: null, kind: options.kind,
+          phase: side.childId === null ? 'forking' : 'sending',
+        }],
       }))
+      // 预分叉还没完成就先等它，避免同时分叉两次
+      const preparing = getState(sessionId).side.preparing
+      if (preparing) await preparing.promise.catch(() => {})
       const { lookup, model, effort } = getState(sessionId).side
       const oldChild = getState(sessionId).side.childId
       const body = { parentSessionId: sessionId, text, lookup, kind: options.kind, model: model ?? undefined, effort: effort || undefined }
@@ -573,7 +593,11 @@ window.__ModuleLoader__.load({
         const childId = result.value?.childId ?? oldChild
         const stale = !(result.value?.features ?? []).includes('fork')
         if (oldChild !== null && childId !== oldChild) archiveCurrent(sessionId, oldChild, childId)
-        patchSide(sessionId, (side) => ({ childId, notice: stale ? tr('side_hostStale') : side.notice }))
+        patchSide(sessionId, (side) => ({
+          childId,
+          notice: stale ? tr('side_hostStale') : side.notice,
+          pending: side.pending.map((p) => (p.id === pendingId ? { ...p, phase: 'thinking' } : p)),
+        }))
         return
       }
       patchSide(sessionId, (side) => ({
@@ -582,6 +606,20 @@ window.__ModuleLoader__.load({
         notice: null,
         pending: side.pending.map((p) => (p.id === pendingId ? { ...p, failed: result.error?.message ?? 'error' } : p)),
       }))
+    }
+
+    /**
+     * 后台预分叉：用户点进侧聊输入框时就先分叉，打字的同时分叉也在进行。
+     * 只在还没有侧聊会话时做；已有会话是否过期由 side.ask 判断。
+     */
+    function prepareSide(sessionId) {
+      const side = getState(sessionId).side
+      if (side.childId !== null || side.preparing !== null) return
+      const promise = call('side.prepare', { parentSessionId: sessionId }).then((result) => {
+        const childId = result.ok ? result.value?.childId : null
+        patchSide(sessionId, (s) => ({ preparing: null, childId: s.childId ?? childId ?? null }))
+      })
+      patchSide(sessionId, { preparing: { promise } })
     }
 
     /** 换成新的分叉会话：当前问答挪进历史段，进行中的提问按新会话重新编号。 */
@@ -873,6 +911,16 @@ window.__ModuleLoader__.load({
 .qsc-select:hover { background-color: var(--qsc-hover); color: var(--qsc-fg); }
 .qsc-select:focus-visible { outline: 2px solid var(--qsc-accent); outline-offset: 1px; }
 .qsc-select.effort { max-width: 130px; }
+.qsc-working { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 12.5px; color: var(--qsc-fg2); }
+.qsc-working-time { color: var(--qsc-fg3); font-variant-numeric: tabular-nums; }
+.qsc-spinner {
+  width: 14px; height: 14px; flex: none; box-sizing: border-box; border-radius: 50%;
+  border: 2px solid var(--qsc-tint2); border-top-color: var(--qsc-accent); animation: qsc-spin .8s linear infinite;
+}
+.qsc-spinner.small { width: 10px; height: 10px; border-width: 1.5px; }
+@keyframes qsc-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .qsc-spinner { animation-duration: 2.4s; } }
+.qsc-select.loading { display: inline-flex; align-items: center; gap: 6px; cursor: default; background-image: none; padding-right: 10px; }
 .qsc-divider { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--qsc-fg3); margin: 4px 0; }
 .qsc-divider::before, .qsc-divider::after { content: ''; flex: 1; border-top: 1px dashed var(--qsc-line2); }
 .qsc-context .txt { flex: 1 1 auto; min-width: 0; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; white-space: pre-wrap; }
@@ -1288,6 +1336,21 @@ window.__ModuleLoader__.load({
           h(MarkdownText, { text, streaming: false, labels, variant: 'compact' })))
     }
 
+    /** 等待回答时的加载行：转圈 + 当前阶段 + 已等待秒数。 */
+    function Working({ since, phase }) {
+      const [now, setNow] = useState(() => Date.now())
+      useEffect(() => {
+        const timer = window.setInterval(() => setNow(Date.now()), 1000)
+        return () => window.clearInterval(timer)
+      }, [])
+      const label = phase === 'forking' ? tr('side_phaseForking') : phase === 'sending' ? tr('side_phaseSending') : tr('side_phaseThinking')
+      const seconds = typeof since === 'number' ? Math.max(0, Math.round((now - since) / 1000)) : null
+      return h('div', { className: 'qsc-working', role: 'status' },
+        h('span', { className: 'qsc-spinner', 'aria-hidden': true }),
+        h('span', null, label),
+        seconds !== null && seconds >= 1 ? h('span', { className: 'qsc-working-time' }, tr('side_elapsed', { n: seconds })) : null)
+    }
+
     function ExchangeCard({ sessionId, item }) {
       const [copied, setCopied] = useState(false)
       let status
@@ -1308,7 +1371,7 @@ window.__ModuleLoader__.load({
           ? h('div', { className: 'qsc-side-error' }, item.failed)
           : item.answer
             ? h(AnswerBody, { text: item.answer })
-            : item.answering ? h('div', { className: 'qsc-a muted' }, '…') : null,
+            : item.answering ? h(Working, { since: item.time, phase: item.phase ?? 'thinking' }) : null,
         h('div', { className: 'qsc-card-actions' },
           item.failed
             ? h('button', { type: 'button', className: 'qsc-act primary', onClick: () => retryPending(sessionId, item.pendingId) }, tr('side_retry'))
@@ -1372,7 +1435,7 @@ window.__ModuleLoader__.load({
         answering: index === side.exchanges.length - 1 && side.running && !ex.answer && side.pending.length === 0,
       }))
       for (const p of side.pending) {
-        items.push({ key: p.id, pendingId: p.id, question: p.question, answer: '', summary: p.summary, time: p.time, answering: p.failed === null, failed: p.failed })
+        items.push({ key: p.id, pendingId: p.id, question: p.question, answer: '', summary: p.summary, time: p.time, phase: p.phase, answering: p.failed === null, failed: p.failed })
       }
 
       const submit = () => {
@@ -1441,9 +1504,11 @@ window.__ModuleLoader__.load({
               h('span', { className: 'qsc-avatar' }, tr('side_ask')),
               h('b', null, tr('side_pendingTitle')),
               h('span', null, `· ${tr('side_pendingSub')}`),
-              side.childId !== null && !side.running
-                ? h('span', { className: 'qsc-pill on' }, h('span', { className: 'qsc-dot' }), tr('side_canContinue'))
-                : null),
+              side.preparing !== null && !side.running
+                ? h('span', { className: 'qsc-pill' }, h('span', { className: 'qsc-spinner small', 'aria-hidden': true }), tr('side_preparing'))
+                : side.childId !== null && !side.running
+                  ? h('span', { className: 'qsc-pill on' }, h('span', { className: 'qsc-dot' }), tr('side_canContinue'))
+                  : null),
             side.context !== null
               ? h('div', { className: 'qsc-context' },
                   h('span', { className: 'txt' }, side.context),
@@ -1458,6 +1523,7 @@ window.__ModuleLoader__.load({
                 placeholder: tr('side_placeholder'),
                 value: side.draft,
                 onChange: (e) => patchSide(sessionId, { draft: e.target.value }),
+                onFocus: () => prepareSide(sessionId),
                 onKeyDown: (e) => {
                   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
                     e.preventDefault()
@@ -1503,7 +1569,7 @@ window.__ModuleLoader__.load({
             title: tr('side_reset'),
             'aria-label': tr('side_reset'),
             disabled: side.running,
-            onClick: () => patchSide(sessionId, (s) => ({ ...emptySide(), lookup: s.lookup, model: s.model, effort: s.effort })),
+            onClick: () => patchSide(sessionId, (s) => ({ ...emptySide(), lookup: s.lookup, model: s.model, effort: s.effort, preparing: s.preparing })),
           }, I.newChat())))
     }
 
@@ -1522,6 +1588,10 @@ window.__ModuleLoader__.load({
       const value = side.model ? `${side.model.provider}\u0000${side.model.model}` : ''
       const mainEffortName = main?.reasoningEffort ? efforts.find((e) => e.id === main.reasoningEffort)?.name ?? main.reasoningEffort : null
       const defaultLabel = !side.model && mainEffortName ? `${tr('side_effortDefault')}（${mainEffortName}）` : tr('side_effortDefault')
+      if (models === null) {
+        return h('div', { className: 'qsc-model' },
+          h('span', { className: 'qsc-select loading' }, h('span', { className: 'qsc-spinner small', 'aria-hidden': true }), tr('side_modelLoading')))
+      }
       return h('div', { className: 'qsc-model', title: tr('side_modelTitle') },
         h('select', {
           className: 'qsc-select model',
