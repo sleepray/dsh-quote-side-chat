@@ -109,7 +109,7 @@ window.__ModuleLoader__.load({
       side_pendingTitle: '待发送',
       side_pendingSub: '不会进入主对话',
       side_canContinue: '可继续',
-      side_placeholder: '问点别的，比如这个改法有风险吗…',
+      side_placeholder: '问点别的…',
       side_lookup: '需要时从工作区 / 主会话查信息',
       side_lookupHint: '打开后侧聊可只读查看工作区文件与主会话，会慢一点、贵一点',
       side_send: '发送（Enter）',
@@ -195,7 +195,7 @@ window.__ModuleLoader__.load({
       side_pendingTitle: 'Draft',
       side_pendingSub: 'stays out of the main chat',
       side_canContinue: 'Ready',
-      side_placeholder: 'Ask something else, e.g. is this change risky…',
+      side_placeholder: 'Ask something else…',
       side_lookup: 'Look up workspace / main session when needed',
       side_lookupHint: 'Lets the side chat read workspace files and the main session, read-only. Slower and costlier.',
       side_send: 'Send (Enter)',
@@ -883,7 +883,7 @@ window.__ModuleLoader__.load({
 .qsc-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .qsc-pill.on .qsc-dot { box-shadow: 0 0 0 3px var(--qsc-tint2); }
 .qsc-side-desc { margin-top: 5px; display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--qsc-fg3); }
-.qsc-side-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+.qsc-side-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
 .qsc-banner { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--qsc-accent); background: var(--qsc-tint); border-radius: 8px; padding: 7px 10px; }
 .qsc-empty { font-size: 12.5px; line-height: 1.6; color: var(--qsc-fg3); padding: 8px 2px; }
 .qsc-card { border: 1px solid var(--qsc-line2); border-radius: 12px; padding: 10px 12px; background: var(--qsc-bg); }
@@ -910,22 +910,23 @@ window.__ModuleLoader__.load({
 .qsc-act.primary { background: var(--qsc-tint); color: var(--qsc-accent); border-color: transparent; }
 .qsc-act.ghost { border-color: transparent; color: var(--qsc-fg3); margin-left: auto; }
 .qsc-composer { border: 1px solid var(--qsc-line2); border-radius: 12px; padding: 10px 12px; background: var(--qsc-bg); display: flex; flex-direction: column; gap: 8px; }
-.qsc-composer-head { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--qsc-fg3); }
+.qsc-composer-head { display: flex; align-items: center; gap: 4px 6px; flex-wrap: wrap; font-size: 12px; color: var(--qsc-fg3); }
 .qsc-composer-head b { color: var(--qsc-fg); font-weight: 600; font-size: 12.5px; }
 .qsc-composer-head .qsc-pill { margin-left: auto; }
 .qsc-context { display: flex; gap: 6px; align-items: flex-start; background: var(--qsc-tint); border-left: 2px solid color-mix(in srgb, var(--qsc-accent) 45%, transparent); border-radius: 0 6px 6px 0; padding: 4px 4px 4px 8px; font-size: 12px; color: var(--qsc-fg2); }
-.qsc-composer-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.qsc-composer-foot { display: flex; align-items: center; gap: 6px 8px; flex-wrap: wrap; min-width: 0; }
 .qsc-composer-foot .qsc-check { margin-left: auto; }
-.qsc-model { display: flex; gap: 6px; min-width: 0; flex: 0 1 auto; }
+.qsc-model { display: flex; gap: 6px; min-width: 0; flex: 1 1 auto; }
 .qsc-select {
   appearance: none; -webkit-appearance: none; font: inherit; font-size: 11.5px; color: var(--qsc-fg2); cursor: pointer;
   border: 1px solid var(--qsc-line2); border-radius: 999px; background: var(--qsc-bg) no-repeat right 8px center / 8px 5px;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 5'%3E%3Cpath d='M1 1l3 3 3-3' fill='none' stroke='%238b929e' stroke-width='1.2'/%3E%3C/svg%3E");
-  padding: 3px 22px 3px 10px; max-width: 190px; text-overflow: ellipsis; white-space: nowrap; overflow: hidden;
+  padding: 3px 22px 3px 10px; max-width: 190px; min-width: 0; flex: 0 1 auto;
+  text-overflow: ellipsis; white-space: nowrap; overflow: hidden;
 }
 .qsc-select:hover { background-color: var(--qsc-hover); color: var(--qsc-fg); }
 .qsc-select:focus-visible { outline: 2px solid var(--qsc-accent); outline-offset: 1px; }
-.qsc-select.effort { max-width: 130px; }
+.qsc-select.effort { max-width: 130px; flex: 0 0 auto; }
 .qsc-caret { display: inline-block; width: 7px; height: 14px; margin-top: 4px; border-radius: 2px; background: var(--qsc-accent); animation: qsc-blink 1s steps(2, start) infinite; }
 @keyframes qsc-blink { to { visibility: hidden; } }
 .qsc-working { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 12.5px; color: var(--qsc-fg2); }
@@ -954,7 +955,7 @@ window.__ModuleLoader__.load({
 }
 .qsc-round:disabled { opacity: .4; cursor: default; }
 .qsc-round.stop { background: var(--qsc-fg); color: var(--qsc-bg); }
-.qsc-check { display: flex; gap: 7px; align-items: center; font-size: 12px; color: var(--qsc-fg2); cursor: pointer; user-select: none; }
+.qsc-check { display: flex; gap: 7px; align-items: center; min-width: 0; font-size: 12px; color: var(--qsc-fg2); cursor: pointer; user-select: none; }
 .qsc-check input { margin: 0; accent-color: var(--qsc-accent); }
 .qsc-side-notice { font-size: 12px; color: var(--qsc-accent); }
 .qsc-side-error { margin-top: 8px; font-size: 12px; color: var(--dsw-alias-state-error-primary, #b3261e); word-break: break-word; }
