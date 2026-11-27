@@ -2,3 +2,7 @@
     - id: quote-side-chat
       name: dsh-quote-side-chat
       config: {}
+# 宿主自带的「引用文本」选区按钮与本插件的选区工具条抢同一个位置（同一次选区只显示一个插件的工具条），
+# 本插件的工具条已包含「引用到主对话」，所以关掉宿主的 message-quotes；卸载本插件后它会自动恢复。
+- id: message-quotes
+  disabled: true

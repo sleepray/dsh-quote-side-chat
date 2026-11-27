@@ -1,552 +1,982 @@
+/**
+ * dsh-quote-side-chat —— 浏览器侧。
+ *
+ * 挂载点（全部走宿主公开的扩展席位，不读写宿主私有 DOM 结构）：
+ *   - conversation.input.dock               引用托盘，位于输入框卡片上方
+ *   - conversation.input.right              输入框工具行里的「引用 N · 回复 M」胶囊
+ *   - conversation.chat.text-interaction    选区工具条（宿主负责定位与收起）
+ *   - conversation.user.text.node           已发送消息里成对渲染「引用 + 回复」
+ *   - sidebar.right.pane.tab                右侧栏「边做边聊」标签页
+ *
+ * 发送：托盘内容 + 输入框草稿拼成一条文本，经宿主输入框自己的 setDraft + submit 发出，
+ * 模型、权限、运行中排队都沿用宿主行为。
+ */
 window.__ModuleLoader__.load({
   id: 'dsh-quote-side-chat',
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } = React
+    const { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } = React
 
-    const API = '/quote-chat/api/'
+    const PACKAGE = 'dsh-quote-side-chat'
+    const NS = 'quoteSideChat'
+    const INTERACTION_ID = 'dsh-quote-side-chat'
+    const TAB_ID = 'dsh-quote-side-chat/side'
+    const TAB_KIND = 'dsh-quote-side-chat.side'
+    const TEXT_RULE_ID = 'qscQuote'
+    const API = 'api/quote-chat'
+    const STORAGE_PREFIX = 'dsh-qsc:v2:'
+    const MAX_QUOTES = 20
+    const MAX_CHARS = 32000
+    const LONG_SELECTION = 2000
+    const POLL_MS = 1200
+    const PENDING_TIMEOUT_MS = 20000
 
     /* ------------------------------------------------------------------ */
-    /* helpers                                                             */
+    /* 文案                                                                */
     /* ------------------------------------------------------------------ */
 
-    async function call(method, payload) {
+    const zh = {
+      tb_count: '已引用 {n} 条',
+      tb_quote: '引用到主对话',
+      tb_ask: '在侧聊里问',
+      tb_copy: '复制',
+      tray_title: '本次引用',
+      tray_sub: '每条可单独回复 · 一起发送',
+      tray_subCollapsed: '{n} 条有回复',
+      tray_collapse: '折叠',
+      tray_expand: '展开',
+      tray_more: '还有 {n} 条 · 展开',
+      tray_clear: '清空',
+      tray_remove: '移除这条引用（连同回复）',
+      tray_reply: '回复',
+      tray_placeholder: '针对这段说点什么…（可留空，只作为上下文）',
+      tray_hintAdd: '⌘⇧C 继续添加',
+      tray_hintTab: 'Tab 跳到下一条回复框',
+      tray_hintSend: '⌘↵ / Enter 一起发出',
+      tray_send: '{q} 条引用 + {r} 条回复将一起发出',
+      tray_sendNoReply: '{q} 条引用将一起发出',
+      tray_sending: '正在发送…',
+      tray_busy: '输入框正忙，稍后再发',
+      tray_overLimit: '已超过建议上限（{max} 条 / 32k 字），仍可发送，但模型可能抓不住重点',
+      tray_longSel: '这段选区有 {n} 字，超过 2000 字，建议只引关键部分',
+      tray_locateFail: '没在当前对话里找到原文',
+      src_para: '第 {n} 段',
+      src_main: '主对话',
+      src_side: '侧聊 · {time}',
+      src_chars: '{n} 字',
+      chip_label: '引用 {q} · 回复 {r}',
+      chip_title: '本次引用托盘',
+      msg_quote: '引用 {n}',
+      msg_locate: '点击跳回原文',
+      side_title: '边做边聊',
+      side_mainRunning: '主对话运行中',
+      side_mainIdle: '主对话空闲',
+      side_desc: '独立会话，不打断主对话；结论可带回主对话',
+      side_banner: '主对话正在执行 · 侧聊随手问随手答',
+      side_you: '你',
+      side_label: '侧聊',
+      side_ask: '问',
+      side_answered: '已回复',
+      side_answering: '回答中',
+      side_failed: '失败',
+      side_noAnswer: '没有回答',
+      side_summary: '摘要后带回',
+      side_bring: '直接带回',
+      side_copy: '复制',
+      side_copied: '已复制',
+      side_retry: '重试',
+      side_pendingTitle: '待发送',
+      side_pendingSub: '不会进入主对话',
+      side_canContinue: '可继续',
+      side_placeholder: '问点别的，比如这个改法有风险吗…',
+      side_lookup: '需要时从工作区 / 主会话查信息',
+      side_lookupHint: '打开后侧聊可只读查看工作区文件与主会话，会慢一点、贵一点',
+      side_send: '发送（Enter）',
+      side_stop: '停止',
+      side_footer: '侧聊 {n} 条 · {state}',
+      side_reset: '新开侧聊',
+      side_empty: '主对话在跑的时候，这里可以随便问，答案不会进主对话；想用就「带回」到引用托盘。',
+      side_context: '针对主对话里的这段',
+      side_removeContext: '移除这段',
+      side_summaryPrompt: '请把下面这段压缩成 1–3 句要点，方便引用回主对话。只输出要点本身：',
+      side_summarizing: '正在摘要，完成后自动带回引用托盘…',
+      side_brought: '已带回引用托盘',
+      side_gone: '原侧聊会话已失效，已新开一个（之前的上下文不再保留）',
+    }
+
+    const en = {
+      tb_count: '{n} quoted',
+      tb_quote: 'Quote to main chat',
+      tb_ask: 'Ask in side chat',
+      tb_copy: 'Copy',
+      tray_title: 'Quotes',
+      tray_sub: 'Reply to each · send together',
+      tray_subCollapsed: '{n} with replies',
+      tray_collapse: 'Collapse',
+      tray_expand: 'Expand',
+      tray_more: '{n} more · expand',
+      tray_clear: 'Clear',
+      tray_remove: 'Remove this quote and its reply',
+      tray_reply: 'Reply',
+      tray_placeholder: 'Say something about this part… (optional, context only)',
+      tray_hintAdd: '⌘⇧C add more',
+      tray_hintTab: 'Tab next reply',
+      tray_hintSend: '⌘↵ / Enter send all',
+      tray_send: '{q} quotes + {r} replies go out together',
+      tray_sendNoReply: '{q} quotes go out together',
+      tray_sending: 'Sending…',
+      tray_busy: 'The composer is busy, try again shortly',
+      tray_overLimit: 'Over the suggested limit ({max} quotes / 32k chars). You can still send.',
+      tray_longSel: 'This selection has {n} characters (over 2000). Consider quoting only the key part.',
+      tray_locateFail: 'Could not find the original text in this conversation',
+      src_para: 'Para {n}',
+      src_main: 'Main chat',
+      src_side: 'Side chat · {time}',
+      src_chars: '{n} chars',
+      chip_label: 'Quotes {q} · Replies {r}',
+      chip_title: 'Quote tray',
+      msg_quote: 'Quote {n}',
+      msg_locate: 'Jump to the original text',
+      side_title: 'Side chat',
+      side_mainRunning: 'Main turn running',
+      side_mainIdle: 'Main chat idle',
+      side_desc: 'Separate session; never interrupts the main chat. Bring answers back as quotes.',
+      side_banner: 'Main chat is working · ask here meanwhile',
+      side_you: 'You',
+      side_label: 'Side chat',
+      side_ask: 'Q',
+      side_answered: 'Answered',
+      side_answering: 'Answering',
+      side_failed: 'Failed',
+      side_noAnswer: 'No answer',
+      side_summary: 'Summarize & bring back',
+      side_bring: 'Bring back',
+      side_copy: 'Copy',
+      side_copied: 'Copied',
+      side_retry: 'Retry',
+      side_pendingTitle: 'Draft',
+      side_pendingSub: 'stays out of the main chat',
+      side_canContinue: 'Ready',
+      side_placeholder: 'Ask something else, e.g. is this change risky…',
+      side_lookup: 'Look up workspace / main session when needed',
+      side_lookupHint: 'Lets the side chat read workspace files and the main session, read-only. Slower and costlier.',
+      side_send: 'Send (Enter)',
+      side_stop: 'Stop',
+      side_footer: '{n} side messages · {state}',
+      side_reset: 'New side chat',
+      side_empty: 'Ask anything here while the main turn runs. Answers stay out of the main chat until you bring them back.',
+      side_context: 'About this part of the main chat',
+      side_removeContext: 'Remove',
+      side_summaryPrompt: 'Compress the following into 1–3 key points to quote back into the main chat. Output only the points:',
+      side_summarizing: 'Summarizing; it will land in the quote tray when done…',
+      side_brought: 'Added to the quote tray',
+      side_gone: 'The previous side session expired; started a new one without its history',
+    }
+
+    function format(template, params) {
+      if (params === undefined) return template
+      return template.replace(/\{(\w+)\}/g, (_, name) => (params[name] === undefined ? '' : String(params[name])))
+    }
+
+    /** apply() 里换成宿主 locale；未绑定或缺词时回落内置中文。 */
+    let tr = (key, params) => format(zh[key] ?? key, params)
+
+    /** apply() 时保存的宿主服务，供组件里打开侧栏使用。 */
+    const host = { sidebarRight: undefined }
+
+    /* ------------------------------------------------------------------ */
+    /* 工具函数                                                            */
+    /* ------------------------------------------------------------------ */
+
+    async function call(op, payload) {
       try {
-        const res = await fetch(`${API}${method}`, {
+        const res = await fetch(API, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(payload ?? {}),
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: JSON.stringify({ ...(payload ?? {}), op }),
         })
-        const body = await res.json()
-        return body
+        const text = await res.text()
+        try {
+          return JSON.parse(text)
+        } catch {
+          return { ok: false, error: { code: `http-${res.status}`, message: text.slice(0, 200) || `HTTP ${res.status}` } }
+        }
       } catch (error) {
         return { ok: false, error: { code: 'network', message: String(error) } }
       }
-    }
-
-    function currentSessionId(ctx) {
-      try {
-        const bound = ctx.uiSession?.adapter?.current?.getSnapshot?.()?.key
-        if (typeof bound === 'string' && bound !== '') return bound
-      } catch {
-        /* older line */
-      }
-      try {
-        return ctx.sessions.list.getSnapshot().current
-      } catch {
-        return undefined
-      }
-    }
-
-    function composeMessage(quotes, text) {
-      const parts = []
-      quotes.forEach((quote, index) => {
-        const body = (quote.text ?? '').trim()
-        if (body === '') return
-        const reply = (quote.reply ?? '').trim()
-        parts.push(`> [引用 ${index + 1}] ${body}`)
-        if (reply !== '') parts.push(`↳ 回复：${reply}`)
-        parts.push('')
-      })
-      const free = (text ?? '').trim()
-      if (free !== '') parts.push(free)
-      return parts.join('\n').trim()
     }
 
     function uid() {
       return `q${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`
     }
 
+    function charCount(text) {
+      return Array.from(String(text ?? '').replace(/\s+/g, '')).length
+    }
+
+    function clock(time) {
+      const d = new Date(time ?? Date.now())
+      return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+    }
+
+    function hasText(value) {
+      return String(value ?? '').trim() !== ''
+    }
+
+    /** 引用来源的短标签，同时用于托盘元信息与消息里的「[引用 N · 来源]」。 */
+    function sourceLabel(source) {
+      if (!source) return ''
+      if (source.kind === 'side') return tr('src_side', { time: clock(source.time) })
+      if (typeof source.paragraph === 'number') return tr('src_para', { n: source.paragraph })
+      return ''
+    }
+
+    /**
+     * 拼出最终发送的文本。
+     * 每条引用：「> [引用 N · 来源] 原文」逐行加 > 前缀；有回复时紧跟「↳ 回复：…」，续行用「↳ 」。
+     * 回复为空的那条只作为上下文。最后附上输入框里的整体要求。
+     */
+    function composeMessage(quotes, text) {
+      const blocks = []
+      let n = 0
+      for (const quote of quotes) {
+        const body = String(quote.text ?? '').trim()
+        if (body === '') continue
+        n += 1
+        const label = sourceLabel(quote.source)
+        const lines = body.split('\n')
+        const out = [`> [引用 ${n}${label === '' ? '' : ` · ${label}`}] ${lines[0]}`]
+        for (const line of lines.slice(1)) out.push(line.trim() === '' ? '>' : `> ${line}`)
+        const reply = String(quote.reply ?? '').trim()
+        if (reply !== '') {
+          const replyLines = reply.split('\n')
+          out.push(`↳ 回复：${replyLines[0]}`)
+          for (const line of replyLines.slice(1)) out.push(`↳ ${line}`)
+        }
+        blocks.push(out.join('\n'))
+      }
+      const free = String(text ?? '').trim()
+      if (free !== '') blocks.push(free)
+      return blocks.join('\n\n')
+    }
+
+    /**
+     * 从 from 起找下一条引用块，供 user-text 规则使用。
+     * 本插件格式「> [引用 N · 来源] … / ↳ 回复」拆出序号、来源与回复；
+     * 普通 Markdown 引用（宿主 message-quotes 被关掉后留下的旧消息）按无序号引用块显示。
+     */
+    const QUOTE_HEAD = /^> \[引用 (\d+)((?: · [^\]\n]*)?)\] ?/u
+    const QUOTE_LINE = /^>(?: |$)/gmu
+    function matchQuoteBlock(text, from) {
+      QUOTE_LINE.lastIndex = from
+      const found = QUOTE_LINE.exec(text)
+      if (found === null) return undefined
+      const lineEnd0 = text.indexOf('\n', found.index)
+      const firstLine = text.slice(found.index, lineEnd0 === -1 ? text.length : lineEnd0)
+      const head = QUOTE_HEAD.exec(firstLine) ?? Object.assign([''], { index: found.index, plain: true })
+      head.index = found.index
+      if (head.plain) head[0] = firstLine.startsWith('> ') ? '> ' : '>'
+      const start = head.index
+      let cursor = start
+      const quoteLines = []
+      const replyLines = []
+      let first = true
+      while (cursor < text.length) {
+        const lineEnd = text.indexOf('\n', cursor)
+        const end = lineEnd === -1 ? text.length : lineEnd
+        const line = text.slice(cursor, end)
+        if (first) {
+          quoteLines.push(line.slice(head[0].length))
+          first = false
+        } else if (replyLines.length === 0 && (line === '>' || line.startsWith('> ')) && !/^> \[引用 \d+/u.test(line)) {
+          quoteLines.push(line === '>' ? '' : line.slice(2))
+        } else if (!head.plain && line.startsWith('↳ ')) {
+          replyLines.push(replyLines.length === 0 ? line.replace(/^↳ (回复：)?/u, '') : line.slice(2))
+        } else {
+          break
+        }
+        cursor = lineEnd === -1 ? text.length : lineEnd + 1
+      }
+      // 块以块级元素展示，自带间距；把紧跟的空行一并吞掉，避免 pre-wrap 下再多出空白行。
+      let stop = cursor
+      while (stop < text.length && text[stop] === '\n') stop += 1
+      return {
+        id: TEXT_RULE_ID,
+        start,
+        end: stop,
+        data: {
+          index: head.plain ? 0 : Number(head[1]),
+          label: head.plain ? '' : head[2].replace(/^ · /u, ''),
+          quote: quoteLines.join('\n'),
+          reply: replyLines.join('\n'),
+        },
+      }
+    }
+
+    const BLOCK_SELECTOR = 'p, li, pre, blockquote, h1, h2, h3, h4, h5, h6, td, th'
+
+    /** 在当前对话正文里找到原文，滚过去并闪一下。 */
+    function locateOriginal(text) {
+      const probe = String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, 24)
+      if (probe === '') return false
+      for (const node of document.querySelectorAll('[data-text-interaction-source]')) {
+        if (!node.textContent.replace(/\s+/g, ' ').includes(probe)) continue
+        let target = node
+        for (const block of node.querySelectorAll(BLOCK_SELECTOR)) {
+          if (block.textContent.replace(/\s+/g, ' ').includes(probe)) {
+            target = block
+            break
+          }
+        }
+        target.scrollIntoView({ block: 'center', behavior: 'smooth' })
+        target.classList.remove('qsc-flash')
+        void target.offsetWidth
+        target.classList.add('qsc-flash')
+        window.setTimeout(() => target.classList.remove('qsc-flash'), 1600)
+        return true
+      }
+      return false
+    }
+
+    /** 读当前选区所在段落序号（相对它所在的那条消息）。 */
+    function describeSelection() {
+      try {
+        const sel = window.getSelection()
+        if (!sel || sel.rangeCount === 0) return {}
+        const node = sel.getRangeAt(0).startContainer
+        const element = node.nodeType === 1 ? node : node.parentElement
+        const source = element?.closest('[data-text-interaction-source]')
+        const block = element?.closest(BLOCK_SELECTOR)
+        if (!source || !block || !source.contains(block)) return {}
+        const index = Array.from(source.querySelectorAll(BLOCK_SELECTOR)).indexOf(block)
+        return index >= 0 ? { paragraph: index + 1 } : {}
+      } catch {
+        return {}
+      }
+    }
+
+    async function copyText(text) {
+      try {
+        await navigator.clipboard.writeText(text)
+        return true
+      } catch {
+        return false
+      }
+    }
+
+    function findComposerCard(from) {
+      for (let node = from; node; node = node.parentElement) {
+        const card = node.querySelector?.('[data-composer-card]')
+        if (card) return card
+      }
+      return null
+    }
+
     /* ------------------------------------------------------------------ */
-    /* styles                                                              */
+    /* 按会话隔离的状态（内存 + sessionStorage）                            */
     /* ------------------------------------------------------------------ */
 
-    const CSS = `
-[data-qsc] { --qsc-accent: var(--dsw-alias-state-business-primary, #2b6bff); }
-[data-qsc] .qsc-tray {
-  margin: 0 0 8px; border: 1px solid var(--dsw-alias-border-l2, #e3e8f2);
-  background: var(--dsw-alias-bg-layer-2, #fbfcff); border-radius: 14px; overflow: hidden;
-}
-[data-qsc] .qsc-head {
-  display: flex; align-items: center; gap: 7px; padding: 8px 10px 6px;
-  font-size: 11.5px; color: var(--dsw-alias-label-tertiary, #8b929e);
-}
-[data-qsc] .qsc-head b { font-size: 12px; color: var(--dsw-alias-label-primary, #16181d); font-weight: 600; }
-[data-qsc] .qsc-count {
-  font-variant-numeric: tabular-nums; font-size: 11px; font-weight: 700;
-  color: var(--qsc-accent); background: color-mix(in srgb, var(--qsc-accent) 12%, transparent);
-  border-radius: 999px; padding: 1px 6px;
-}
-[data-qsc] .qsc-head-actions { margin-left: auto; display: flex; gap: 2px; }
-[data-qsc] .qsc-icon {
-  width: 22px; height: 22px; border: 0; background: transparent; border-radius: 6px; cursor: pointer;
-  color: var(--dsw-alias-label-tertiary, #8b929e); display: inline-flex; align-items: center; justify-content: center;
-}
-[data-qsc] .qsc-icon:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(0,0,0,.05)); }
+    const states = new Map()
+    const listeners = new Map()
 
-[data-qsc] .qsc-item { padding: 8px 9px 9px 10px; border-top: 1px solid var(--dsw-alias-border-l1, #eef1f6); }
-[data-qsc] .qsc-quote {
-  display: flex; gap: 8px; align-items: flex-start;
-  background: color-mix(in srgb, var(--qsc-accent) 6%, transparent);
-  border-left: 3px solid color-mix(in srgb, var(--qsc-accent) 35%, transparent);
-  border-radius: 0 8px 8px 0; padding: 6px 8px;
-}
-[data-qsc] .qsc-num {
-  flex: none; width: 17px; height: 17px; border-radius: 5px; margin-top: 1px;
-  background: color-mix(in srgb, var(--qsc-accent) 14%, transparent); color: var(--qsc-accent);
-  font-size: 10px; font-weight: 700; display: flex; align-items: center; justify-content: center;
-  font-variant-numeric: tabular-nums;
-}
-[data-qsc] .qsc-text {
-  flex: 1 1 auto; min-width: 0; font-size: 12px; line-height: 1.55;
-  color: var(--dsw-alias-label-primary, #39445a);
-  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
-}
-[data-qsc] .qsc-meta { font-size: 10.5px; color: var(--dsw-alias-label-tertiary, #8b929e); margin-top: 2px; }
-[data-qsc] .qsc-x {
-  flex: none; border: 0; background: transparent; cursor: pointer; padding: 0 2px; line-height: 1;
-  color: var(--dsw-alias-label-tertiary, #8b929e); font-size: 14px;
-}
-[data-qsc] .qsc-x:hover { color: var(--dsw-alias-state-error-primary, #b3261e); }
+    function emptySide() {
+      return {
+        childId: null,
+        lookup: false,
+        draft: '',
+        context: null,
+        exchanges: [],
+        pending: [],
+        running: false,
+        notice: null,
+        autoBring: null,
+      }
+    }
 
-[data-qsc] .qsc-reply {
-  margin: 6px 0 0 25px; width: calc(100% - 25px); box-sizing: border-box;
-  border: 1px dashed var(--dsw-alias-border-l2, #d8dfeb); border-radius: 8px;
-  background: var(--dsw-alias-bg-layer-1, #fff); padding: 6px 8px; resize: none;
-  font: inherit; font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-primary, #23262d);
-}
-[data-qsc] .qsc-reply::placeholder { color: var(--dsw-alias-label-tertiary, #a2a9b5); }
-[data-qsc] .qsc-reply:focus {
-  outline: none; border-style: solid; border-color: var(--qsc-accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--qsc-accent) 14%, transparent);
-}
-[data-qsc] .qsc-foot {
-  display: flex; align-items: center; gap: 8px; padding: 7px 10px;
-  border-top: 1px dashed var(--dsw-alias-border-l1, #e6eaf2);
-  font-size: 10.5px; color: var(--dsw-alias-label-tertiary, #8b929e);
-}
-[data-qsc] .qsc-send-hint { margin-left: auto; color: var(--qsc-accent); display: inline-flex; gap: 4px; align-items: center; }
-[data-qsc] .qsc-send {
-  border: 0; cursor: pointer; border-radius: 8px; padding: 4px 10px; font-size: 11.5px; font-weight: 600;
-  background: var(--qsc-accent); color: #fff;
-}
-[data-qsc] .qsc-send:disabled { opacity: .45; cursor: default; }
+    function emptyState() {
+      return { quotes: [], collapsed: false, notice: null, focusId: null, side: emptySide() }
+    }
 
-[data-qsc] .qsc-toolbar {
-  position: fixed; z-index: 60; transform: translate(-50%, -100%);
-  display: flex; align-items: center; gap: 2px; padding: 4px;
-  background: #1c1f26; border-radius: 10px; box-shadow: 0 10px 26px rgba(16,24,40,.28);
-}
-[data-qsc] .qsc-tb {
-  border: 0; cursor: pointer; background: transparent; color: #d6dbe4;
-  font-size: 12px; padding: 5px 9px; border-radius: 7px; white-space: nowrap;
-}
-[data-qsc] .qsc-tb:hover { background: #2a2f38; color: #fff; }
-[data-qsc] .qsc-tb.primary { background: var(--qsc-accent); color: #fff; font-weight: 500; }
-[data-qsc] .qsc-tb.primary:hover { filter: brightness(1.08); }
+    function loadState(sessionId) {
+      const base = emptyState()
+      try {
+        const raw = window.sessionStorage.getItem(STORAGE_PREFIX + sessionId)
+        if (!raw) return base
+        const saved = JSON.parse(raw)
+        return {
+          ...base,
+          quotes: Array.isArray(saved.quotes) ? saved.quotes.filter((q) => q && typeof q.text === 'string') : [],
+          collapsed: saved.collapsed === true,
+          side: {
+            ...base.side,
+            childId: typeof saved.childId === 'string' ? saved.childId : null,
+            lookup: saved.lookup === true,
+            draft: typeof saved.sideDraft === 'string' ? saved.sideDraft : '',
+          },
+        }
+      } catch {
+        return base
+      }
+    }
 
-[data-qsc] .qsc-side {
-  position: fixed; right: 16px; bottom: 88px; width: 360px; height: 58vh; z-index: 55;
-  display: flex; flex-direction: column; overflow: hidden;
-  background: var(--dsw-alias-bg-layer-1, #fff); border: 1px solid var(--dsw-alias-border-l2, #e3e8f2);
-  border-radius: 14px; box-shadow: 0 18px 48px rgba(16,24,40,.22);
+    function persist(sessionId, state) {
+      try {
+        window.sessionStorage.setItem(STORAGE_PREFIX + sessionId, JSON.stringify({
+          quotes: state.quotes,
+          collapsed: state.collapsed,
+          childId: state.side.childId,
+          lookup: state.side.lookup,
+          sideDraft: state.side.draft,
+        }))
+      } catch {
+        /* 存储不可用时只保留内存状态 */
+      }
+    }
+
+    function getState(sessionId) {
+      let state = states.get(sessionId)
+      if (state === undefined) {
+        state = loadState(sessionId)
+        states.set(sessionId, state)
+      }
+      return state
+    }
+
+    /** updater 必须是纯函数：不要在里面再调 setState。 */
+    function setState(sessionId, updater) {
+      const prev = getState(sessionId)
+      const next = updater(prev)
+      if (next === prev) return
+      states.set(sessionId, next)
+      persist(sessionId, next)
+      for (const listener of [...(listeners.get(sessionId) ?? [])]) listener()
+    }
+
+    function patchSide(sessionId, patch) {
+      setState(sessionId, (s) => ({ ...s, side: { ...s.side, ...(typeof patch === 'function' ? patch(s.side) : patch) } }))
+    }
+
+    function subscribe(sessionId, listener) {
+      let set = listeners.get(sessionId)
+      if (set === undefined) {
+        set = new Set()
+        listeners.set(sessionId, set)
+      }
+      set.add(listener)
+      return () => set.delete(listener)
+    }
+
+    function useSessionState(sessionId) {
+      const sub = useCallback((listener) => subscribe(sessionId, listener), [sessionId])
+      const snap = useCallback(() => getState(sessionId), [sessionId])
+      return useSyncExternalStore(sub, snap)
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* 动作                                                                */
+    /* ------------------------------------------------------------------ */
+
+    function addQuote(sessionId, text, source) {
+      const value = String(text ?? '').trim()
+      if (value === '') return
+      const id = uid()
+      const chars = charCount(value)
+      setState(sessionId, (s) => ({
+        ...s,
+        collapsed: false,
+        focusId: id,
+        notice: chars > LONG_SELECTION ? tr('tray_longSel', { n: chars }) : null,
+        quotes: [...s.quotes, { id, text: value, reply: '', source: source ?? { kind: 'main' }, chars }],
+      }))
+    }
+
+    function openSideTab(sessionId) {
+      try {
+        host.sidebarRight?.openTabIn(sessionId, TAB_KIND)
+      } catch {
+        /* 右侧栏不可用时状态仍保留 */
+      }
+    }
+
+    function askInSide(sessionId, selection) {
+      patchSide(sessionId, { context: hasText(selection) ? String(selection).trim() : null })
+      openSideTab(sessionId)
+      window.setTimeout(() => {
+        document.querySelector(`[data-qsc-side-input="${CSS.escape(sessionId)}"]`)?.focus()
+      }, 150)
+    }
+
+    /**
+     * 在侧聊里问一句。
+     * @param {string} sessionId 主对话会话 id
+     * @param {string} question 发给侧聊的完整问题（已含引用上下文）
+     * @param {{ kind?: 'summary', autoBring?: boolean }} [options]
+     */
+    async function sendSide(sessionId, question, options = {}) {
+      const text = String(question ?? '').trim()
+      if (text === '') return
+      const before = getState(sessionId).side
+      const base = before.exchanges.length + before.pending.length
+      const pendingId = uid()
+      const summary = options.kind === 'summary'
+      patchSide(sessionId, (side) => ({
+        running: true,
+        notice: options.autoBring ? tr('side_summarizing') : null,
+        autoBring: options.autoBring ? { index: base, source: { kind: 'side', time: Date.now() } } : side.autoBring,
+        pending: [...side.pending, { id: pendingId, question: text, base, time: Date.now(), summary, failed: null, kind: options.kind }],
+      }))
+      const { lookup } = getState(sessionId).side
+      let childId = getState(sessionId).side.childId
+      const start = () => call('side.start', { parentSessionId: sessionId, text, lookup, kind: options.kind })
+      let result
+      if (childId === null) {
+        result = await start()
+        if (result.ok) childId = result.value.childId
+      } else {
+        result = await call('side.ask', { childId, parentSessionId: sessionId, text, lookup, kind: options.kind })
+        if (!result.ok && result.error?.message === 'side-session-gone') {
+          // 侧聊会话随宿主重启失效：新开一个继续问，历史不保留。
+          result = await start()
+          if (result.ok) {
+            childId = result.value.childId
+            patchSide(sessionId, (side) => ({
+              exchanges: [],
+              notice: tr('side_gone'),
+              pending: side.pending.map((p) => ({ ...p, base: 0 })),
+              autoBring: side.autoBring ? { ...side.autoBring, index: 0 } : null,
+            }))
+          }
+        }
+      }
+      if (result.ok) {
+        patchSide(sessionId, { childId })
+        return
+      }
+      patchSide(sessionId, (side) => ({
+        running: side.pending.some((p) => p.id !== pendingId && p.failed === null),
+        autoBring: null,
+        notice: null,
+        pending: side.pending.map((p) => (p.id === pendingId ? { ...p, failed: result.error?.message ?? 'error' } : p)),
+      }))
+    }
+
+    function retryPending(sessionId, pendingId) {
+      const item = getState(sessionId).side.pending.find((p) => p.id === pendingId)
+      if (!item) return
+      patchSide(sessionId, (side) => ({ pending: side.pending.filter((p) => p.id !== pendingId) }))
+      void sendSide(sessionId, item.question, { kind: item.kind, autoBring: item.summary })
+    }
+
+    /** 摘要后带回：让侧聊用它继承的模型再压缩一次，完成后自动进托盘。 */
+    function summarizeBack(sessionId, text) {
+      const body = String(text ?? '').trim()
+      if (body === '') return
+      const prompt = `${tr('side_summaryPrompt')}\n${body.split('\n').map((l) => `> ${l}`).join('\n')}`
+      void sendSide(sessionId, prompt, { kind: 'summary', autoBring: true })
+    }
+
+    async function refreshSide(sessionId) {
+      const { childId } = getState(sessionId).side
+      if (childId === null) return
+      const result = await call('side.state', { childId })
+      if (!result.ok) return
+      const side = getState(sessionId).side
+      if (side.childId !== childId) return
+      const { running, exchanges } = result.value ?? {}
+      const list = Array.isArray(exchanges) ? exchanges : side.exchanges
+      const now = Date.now()
+      const pending = side.pending
+        .filter((p) => p.failed !== null || list.length <= p.base)
+        .map((p) => (p.failed === null && !running && now - p.time > PENDING_TIMEOUT_MS ? { ...p, failed: tr('side_noAnswer') } : p))
+      const stillRunning = Boolean(running) || pending.some((p) => p.failed === null)
+      let autoBring = side.autoBring
+      let notice = side.notice
+      let bring = null
+      if (autoBring !== null && !stillRunning) {
+        const target = list[autoBring.index]
+        if (target?.answer) {
+          bring = { text: target.answer, source: autoBring.source }
+          notice = tr('side_brought')
+        } else {
+          notice = null
+        }
+        autoBring = null
+      }
+      patchSide(sessionId, { exchanges: list, pending, running: stillRunning, autoBring, notice })
+      if (bring !== null) addQuote(sessionId, bring.text, bring.source)
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* 样式（插件生命周期内挂在 document.head）                             */
+    /* ------------------------------------------------------------------ */
+
+    const CSS_TEXT = `
+.qsc-root, .qsc-side, .qsc-tb, .qsc-msg-block, .qsc-chip {
+  --qsc-accent: var(--dsw-alias-state-business-primary, #2b6bff);
+  --qsc-fg: var(--dsw-alias-label-primary, #16181d);
+  --qsc-fg2: var(--dsw-alias-label-secondary, #4a5160);
+  --qsc-fg3: var(--dsw-alias-label-tertiary, #8b929e);
+  --qsc-line: var(--dsw-alias-border-l1, #eef1f6);
+  --qsc-line2: var(--dsw-alias-border-l2, #e3e8f2);
+  --qsc-bg: var(--dsw-alias-bg-layer-1, #fff);
+  --qsc-bg2: var(--dsw-alias-bg-layer-2, #fbfcff);
+  --qsc-hover: var(--dsw-alias-interactive-bg-hover, rgba(0,0,0,.05));
+  --qsc-tint: color-mix(in srgb, var(--qsc-accent) 7%, transparent);
+  --qsc-tint2: color-mix(in srgb, var(--qsc-accent) 14%, transparent);
 }
-[data-qsc] .qsc-side-head {
-  display: flex; align-items: center; gap: 8px; padding: 9px 11px;
-  border-bottom: 1px solid var(--dsw-alias-border-l1, #eef1f6); font-size: 12.5px; font-weight: 600;
-  color: var(--dsw-alias-label-primary, #16181d);
+.qsc-root { width: 100%; box-sizing: border-box; margin: 0 0 8px; }
+.qsc-icon-btn {
+  width: 24px; height: 24px; border: 0; background: transparent; border-radius: 6px; cursor: pointer; padding: 0;
+  color: var(--qsc-fg3); display: inline-flex; align-items: center; justify-content: center; flex: none;
 }
-[data-qsc] .qsc-dot { width: 6px; height: 6px; border-radius: 50%; background: #9aa3b2; }
-[data-qsc] .qsc-dot.on { background: var(--qsc-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--qsc-accent) 16%, transparent); }
-[data-qsc] .qsc-side-body { flex: 1 1 auto; overflow: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
-[data-qsc] .qsc-msg { font-size: 12.5px; line-height: 1.6; color: var(--dsw-alias-label-primary, #23262d); white-space: pre-wrap; }
-[data-qsc] .qsc-msg.me { align-self: flex-end; background: var(--dsw-alias-bg-layer-2, #eef1f6); border-radius: 10px 10px 3px 10px; padding: 6px 9px; max-width: 85%; }
-[data-qsc] .qsc-msg.ai { align-self: stretch; }
-[data-qsc] .qsc-msg.empty { color: var(--dsw-alias-label-tertiary, #8b929e); font-size: 12px; }
-[data-qsc] .qsc-side-foot { border-top: 1px solid var(--dsw-alias-border-l1, #eef1f6); padding: 8px; display: flex; gap: 6px; }
-[data-qsc] .qsc-side-input {
-  flex: 1 1 auto; resize: none; border: 1px solid var(--dsw-alias-border-l2, #d8dfeb); border-radius: 9px;
-  padding: 7px 9px; font: inherit; font-size: 12.5px; color: var(--dsw-alias-label-primary, #23262d);
-  background: var(--dsw-alias-bg-layer-1, #fff); min-height: 34px; max-height: 120px;
+.qsc-icon-btn:hover { background: var(--qsc-hover); color: var(--qsc-fg); }
+.qsc-icon-btn.danger:hover { color: var(--dsw-alias-state-error-primary, #b3261e); }
+.qsc-icon-btn:disabled { opacity: .4; cursor: default; }
+.qsc-ic { width: 14px; height: 14px; flex: none; }
+
+/* 托盘 */
+.qsc-tray { border: 1px solid var(--qsc-line2); background: var(--qsc-bg); border-radius: 14px; overflow: hidden; }
+.qsc-head { display: flex; align-items: center; gap: 7px; padding: 9px 10px 7px 12px; font-size: 12px; color: var(--qsc-fg3); }
+.qsc-head > .qsc-ic { color: var(--qsc-accent); }
+.qsc-head b { font-size: 13px; color: var(--qsc-fg); font-weight: 600; }
+.qsc-badge {
+  font-variant-numeric: tabular-nums; font-size: 11px; font-weight: 700; line-height: 16px;
+  color: var(--qsc-accent); background: var(--qsc-tint2); border-radius: 999px; padding: 0 6px;
 }
-[data-qsc] .qsc-side-input:focus { outline: none; border-color: var(--qsc-accent); }
-[data-qsc] .qsc-bring {
-  align-self: flex-start; border: 1px solid var(--dsw-alias-border-l2, #d8dfeb); background: transparent;
-  color: var(--qsc-accent); border-radius: 6px; padding: 3px 8px; font-size: 11px; cursor: pointer;
+.qsc-head-actions { margin-left: auto; display: flex; gap: 2px; }
+.qsc-list { max-height: min(46vh, 420px); overflow-y: auto; overscroll-behavior: contain; }
+.qsc-item { padding: 8px 12px 10px; }
+.qsc-item + .qsc-item { border-top: 1px solid var(--qsc-line); }
+.qsc-quote {
+  display: flex; gap: 8px; align-items: flex-start; background: var(--qsc-tint);
+  border-left: 3px solid color-mix(in srgb, var(--qsc-accent) 45%, transparent);
+  border-radius: 0 8px 8px 0; padding: 7px 6px 7px 9px;
 }
+.qsc-num {
+  flex: none; min-width: 18px; height: 18px; border-radius: 5px; margin-top: 1px; padding: 0 3px;
+  background: var(--qsc-bg); color: var(--qsc-fg2); border: 1px solid var(--qsc-line2); box-sizing: border-box;
+  font-size: 11px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; font-variant-numeric: tabular-nums;
+}
+.qsc-quote-body { flex: 1 1 auto; min-width: 0; }
+.qsc-text {
+  font-size: 13px; line-height: 1.55; color: var(--qsc-fg); cursor: pointer; white-space: pre-wrap; word-break: break-word;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.qsc-text:hover { color: var(--qsc-accent); }
+.qsc-meta { font-size: 11px; color: var(--qsc-fg3); margin-top: 2px; }
+.qsc-reply-row {
+  margin: 6px 0 0 30px; display: flex; gap: 6px; align-items: flex-start; cursor: text;
+  border: 1px dashed var(--qsc-line2); border-radius: 8px; background: var(--qsc-bg); padding: 6px 9px;
+}
+.qsc-reply-row.filled { border-style: solid; }
+.qsc-reply-row:focus-within { border-style: solid; border-color: var(--qsc-accent); box-shadow: 0 0 0 3px var(--qsc-tint2); }
+.qsc-reply-label { flex: none; font-size: 11px; line-height: 19px; color: var(--qsc-fg3); }
+.qsc-reply-row:focus-within .qsc-reply-label { color: var(--qsc-accent); }
+.qsc-reply {
+  flex: 1 1 auto; min-width: 0; border: 0; outline: none; background: transparent; resize: none; padding: 0; margin: 0;
+  font: inherit; font-size: 13px; line-height: 19px; color: var(--qsc-fg); height: 19px; max-height: 160px; overflow-y: auto;
+}
+.qsc-reply::placeholder { color: var(--qsc-fg3); }
+.qsc-collapsed { padding: 0 12px 9px; display: flex; flex-direction: column; gap: 4px; }
+.qsc-collapsed-row { display: flex; gap: 6px; align-items: center; font-size: 12px; color: var(--qsc-fg2); min-width: 0; }
+.qsc-collapsed-row .txt { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.qsc-collapsed-more { border: 0; background: transparent; padding: 0; text-align: left; font-size: 11.5px; color: var(--qsc-accent); cursor: pointer; font-family: inherit; }
+.qsc-notice {
+  margin: 0 12px 8px; font-size: 11.5px; line-height: 1.5; color: var(--dsw-alias-state-warn-label, #9a6700);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d29922) 12%, transparent); border-radius: 6px; padding: 4px 8px;
+}
+.qsc-foot {
+  display: flex; align-items: center; gap: 6px; padding: 7px 12px; flex-wrap: wrap;
+  border-top: 1px solid var(--qsc-line); font-size: 11.5px; color: var(--qsc-fg3);
+}
+.qsc-foot .sep { opacity: .6; }
+.qsc-send {
+  margin-left: auto; border: 0; background: transparent; cursor: pointer; padding: 2px 6px; border-radius: 6px; font-family: inherit;
+  color: var(--qsc-accent); font-size: 12px; display: inline-flex; gap: 4px; align-items: center; font-weight: 500;
+}
+.qsc-send:hover { background: var(--qsc-tint); }
+.qsc-send:disabled { opacity: .5; cursor: default; background: transparent; }
+
+/* 输入框工具行胶囊 */
+.qsc-chip {
+  display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 9px; border-radius: 999px; cursor: pointer;
+  border: 1px solid color-mix(in srgb, var(--qsc-accent) 30%, transparent); background: var(--qsc-tint); font-family: inherit;
+  color: var(--qsc-accent); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.qsc-chip:hover { background: var(--qsc-tint2); }
+
+/* 选区工具条（深色浮条，明暗主题一致） */
+.qsc-tb {
+  display: flex; align-items: center; gap: 2px; padding: 4px; white-space: nowrap;
+  background: #1c1f26; border-radius: 10px; box-shadow: 0 10px 26px rgba(16,24,40,.28); color: #d6dbe4;
+}
+.qsc-tb-count { font-size: 12px; color: #9aa3b2; padding: 0 8px 0 6px; border-right: 1px solid #343a45; margin-right: 2px; }
+.qsc-tb-btn {
+  border: 0; cursor: pointer; background: transparent; color: #d6dbe4; display: inline-flex; align-items: center; gap: 5px;
+  font-size: 12.5px; padding: 5px 9px; border-radius: 7px; white-space: nowrap; font-family: inherit;
+}
+.qsc-tb-btn:hover { background: #2a2f38; color: #fff; }
+.qsc-tb-btn.primary { background: var(--qsc-accent); color: #fff; font-weight: 500; }
+.qsc-tb-btn.primary:hover { filter: brightness(1.08); }
+.qsc-kbd { font-size: 10.5px; padding: 1px 5px; border-radius: 4px; background: rgba(255,255,255,.18); letter-spacing: .5px; }
+
+/* 已发送消息里的引用块 */
+.qsc-msg-block { display: block; margin: 2px 0 6px; white-space: normal; text-align: left; }
+.qsc-msg-quote {
+  display: flex; gap: 6px; align-items: baseline; background: var(--qsc-tint);
+  border-left: 3px solid color-mix(in srgb, var(--qsc-accent) 45%, transparent); border-radius: 0 6px 6px 0;
+  padding: 4px 8px; font-size: 13px; line-height: 1.55; color: var(--qsc-fg2); cursor: pointer;
+}
+.qsc-msg-quote:hover { color: var(--qsc-fg); }
+.qsc-msg-tag { flex: none; font-size: 11px; color: var(--qsc-fg3); white-space: nowrap; }
+.qsc-msg-text { white-space: pre-wrap; word-break: break-word; }
+.qsc-msg-reply { display: flex; gap: 4px; padding: 3px 0 0 12px; color: var(--qsc-fg); white-space: pre-wrap; word-break: break-word; }
+.qsc-msg-reply::before { content: '└'; color: var(--qsc-fg3); flex: none; }
+@keyframes qsc-flash { 0%, 30% { background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #2b6bff) 18%, transparent); } 100% { background: transparent; } }
+.qsc-flash { animation: qsc-flash 1.6s ease-out; border-radius: 4px; }
+
+/* 侧聊标签页 */
+.qsc-side { position: relative; display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--qsc-bg); color: var(--qsc-fg); font-size: 13px; }
+.qsc-side-head { padding: 12px 14px 10px; border-bottom: 1px solid var(--qsc-line); }
+.qsc-side-title { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; }
+.qsc-side-title > .qsc-ic { color: var(--qsc-accent); width: 16px; height: 16px; }
+.qsc-pill { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 500; border-radius: 999px; padding: 1px 8px; background: var(--qsc-bg2); color: var(--qsc-fg3); border: 1px solid var(--qsc-line); white-space: nowrap; }
+.qsc-pill.on { background: var(--qsc-tint); color: var(--qsc-accent); border-color: transparent; }
+.qsc-pill.ok { background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #1a7f37) 12%, transparent); color: var(--dsw-alias-state-success-primary, #1a7f37); border-color: transparent; }
+.qsc-pill.err { background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #b3261e) 10%, transparent); color: var(--dsw-alias-state-error-primary, #b3261e); border-color: transparent; }
+.qsc-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.qsc-pill.on .qsc-dot { box-shadow: 0 0 0 3px var(--qsc-tint2); }
+.qsc-side-desc { margin-top: 5px; display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--qsc-fg3); }
+.qsc-side-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+.qsc-banner { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--qsc-accent); background: var(--qsc-tint); border-radius: 8px; padding: 7px 10px; }
+.qsc-empty { font-size: 12.5px; line-height: 1.6; color: var(--qsc-fg3); padding: 8px 2px; }
+.qsc-card { border: 1px solid var(--qsc-line2); border-radius: 12px; padding: 10px 12px; background: var(--qsc-bg); }
+.qsc-card-head { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--qsc-fg3); }
+.qsc-avatar { width: 18px; height: 18px; border-radius: 5px; background: var(--qsc-bg2); border: 1px solid var(--qsc-line); font-size: 10.5px; display: inline-flex; align-items: center; justify-content: center; color: var(--qsc-fg2); flex: none; }
+.qsc-card-head .qsc-pill { margin-left: auto; }
+.qsc-q { display: flex; gap: 7px; margin-top: 8px; font-size: 13px; line-height: 1.55; color: var(--qsc-fg); white-space: pre-wrap; word-break: break-word; }
+.qsc-q-tag { flex: none; font-size: 11px; line-height: 20px; color: var(--qsc-fg3); }
+.qsc-q-quote { display: block; color: var(--qsc-fg2); background: var(--qsc-tint); border-left: 2px solid color-mix(in srgb, var(--qsc-accent) 45%, transparent); padding: 2px 7px; margin: 2px 0 4px; border-radius: 0 5px 5px 0; }
+.qsc-a { margin-top: 8px; font-size: 13px; line-height: 1.65; color: var(--qsc-fg); white-space: pre-wrap; word-break: break-word; user-select: text; }
+.qsc-a.muted { color: var(--qsc-fg3); }
+.qsc-card-actions { display: flex; align-items: center; gap: 6px; margin-top: 9px; }
+.qsc-card-actions:empty { display: none; }
+.qsc-act {
+  border: 1px solid var(--qsc-line2); background: var(--qsc-bg); color: var(--qsc-fg2); border-radius: 7px; padding: 3px 9px;
+  font-size: 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; font-family: inherit;
+}
+.qsc-act:hover { border-color: color-mix(in srgb, var(--qsc-accent) 40%, transparent); color: var(--qsc-accent); }
+.qsc-act.primary { background: var(--qsc-tint); color: var(--qsc-accent); border-color: transparent; }
+.qsc-act.ghost { border-color: transparent; color: var(--qsc-fg3); margin-left: auto; }
+.qsc-composer { border: 1px solid var(--qsc-line2); border-radius: 12px; padding: 10px 12px; background: var(--qsc-bg); display: flex; flex-direction: column; gap: 8px; }
+.qsc-composer-head { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--qsc-fg3); }
+.qsc-composer-head b { color: var(--qsc-fg); font-weight: 600; font-size: 12.5px; }
+.qsc-composer-head .qsc-pill { margin-left: auto; }
+.qsc-context { display: flex; gap: 6px; align-items: flex-start; background: var(--qsc-tint); border-left: 2px solid color-mix(in srgb, var(--qsc-accent) 45%, transparent); border-radius: 0 6px 6px 0; padding: 4px 4px 4px 8px; font-size: 12px; color: var(--qsc-fg2); }
+.qsc-context .txt { flex: 1 1 auto; min-width: 0; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; white-space: pre-wrap; }
+.qsc-input-row { display: flex; gap: 8px; align-items: flex-end; border: 1px solid var(--qsc-line2); border-radius: 10px; padding: 7px 7px 7px 10px; }
+.qsc-input-row:focus-within { border-color: var(--qsc-accent); box-shadow: 0 0 0 3px var(--qsc-tint2); }
+.qsc-side-input {
+  flex: 1 1 auto; min-width: 0; border: 0; outline: none; resize: none; background: transparent; padding: 3px 0; margin: 0;
+  font: inherit; font-size: 13px; line-height: 20px; color: var(--qsc-fg); height: 26px; max-height: 160px; overflow-y: auto;
+}
+.qsc-side-input::placeholder { color: var(--qsc-fg3); }
+.qsc-round {
+  width: 28px; height: 28px; flex: none; border-radius: 8px; border: 0; cursor: pointer;
+  background: var(--qsc-accent); color: #fff; display: inline-flex; align-items: center; justify-content: center;
+}
+.qsc-round:disabled { opacity: .4; cursor: default; }
+.qsc-round.stop { background: var(--qsc-fg); color: var(--qsc-bg); }
+.qsc-check { display: flex; gap: 7px; align-items: center; font-size: 12px; color: var(--qsc-fg2); cursor: pointer; user-select: none; }
+.qsc-check input { margin: 0; accent-color: var(--qsc-accent); }
+.qsc-side-notice { font-size: 12px; color: var(--qsc-accent); }
+.qsc-side-error { margin-top: 8px; font-size: 12px; color: var(--dsw-alias-state-error-primary, #b3261e); word-break: break-word; }
+.qsc-side-foot { display: flex; align-items: center; gap: 6px; padding: 8px 14px; border-top: 1px solid var(--qsc-line); font-size: 11.5px; color: var(--qsc-fg3); }
+.qsc-side-foot .qsc-icon-btn { margin-left: auto; }
+.qsc-sel-bar { position: absolute; z-index: 5; transform: translate(-50%, calc(-100% - 6px)); }
 `
 
     /* ------------------------------------------------------------------ */
-    /* component                                                           */
+    /* 图标                                                                */
     /* ------------------------------------------------------------------ */
 
-    function QuoteDock(props) {
-      const ctx = props.ctx
-      const [quotes, setQuotes] = useState([])
-      const [selection, setSelection] = useState(null)
-      const [busy, setBusy] = useState(false)
-      const [focusId, setFocusId] = useState(null)
-      const [sideOpen, setSideOpen] = useState(false)
-      const [sideChildId, setSideChildId] = useState(null)
-      const [sideLog, setSideLog] = useState([])
-      const [sideInput, setSideInput] = useState('')
-      const [sideRunning, setSideRunning] = useState(false)
+    function icon(paths, size = 14) {
+      return h('svg', {
+        viewBox: '0 0 16 16', width: size, height: size, fill: 'none', stroke: 'currentColor',
+        strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true, className: 'qsc-ic',
+      }, ...paths.map((d, i) => h('path', { key: i, d })))
+    }
+    const I = {
+      quote: () => icon(['M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z']),
+      chevronDown: () => icon(['M4 6l4 4 4-4']),
+      chevronUp: () => icon(['M4 10l4-4 4 4']),
+      trash: () => icon(['M3 4.5h10', 'M6.5 4.5V3h3v1.5', 'M4.5 4.5l.6 8.5h5.8l.6-8.5']),
+      close: () => icon(['M4 4l8 8', 'M12 4l-8 8']),
+      up: () => icon(['M8 13V3', 'M4 7l4-4 4 4']),
+      copy: () => icon(['M5.5 5.5h7v7h-7z', 'M3.5 10.5v-7h7']),
+      bring: () => icon(['M8 11V3', 'M5 6l3-3 3 3', 'M3 13h10']),
+      sparkle: () => icon(['M8 2.5l1.2 3.3 3.3 1.2-3.3 1.2L8 11.5 6.8 8.2 3.5 7l3.3-1.2z']),
+      info: () => icon(['M8 14A6 6 0 108 2a6 6 0 000 12z', 'M8 7.5v3.5', 'M8 5.2v.1']),
+      chat: () => icon(['M2.5 3.5h8v6h-4.5l-2.5 2v-2h-1z', 'M10.5 6h3v5.5h-1v1.8l-2-1.8H7']),
+      stop: () => icon(['M4.5 4.5h7v7h-7z'], 12),
+      newChat: () => icon(['M3 3.5h10v9H3z', 'M8 6v4', 'M6 8h4']),
+    }
+
+    function autosize(node, base) {
+      if (!node) return
+      node.style.height = `${base}px`
+      node.style.height = `${Math.max(base, node.scrollHeight)}px`
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* 托盘（conversation.input.dock）                                      */
+    /* ------------------------------------------------------------------ */
+
+    function QuoteTray(props) {
+      const { sessionId, useInput, inputActions } = props
+      const state = useSessionState(sessionId)
+      const draft = useInput((s) => s.draft) ?? ''
+      const phase = useInput((s) => s.phase) ?? 'plain'
+      const rootRef = useRef(null)
       const replyRefs = useRef(new Map())
-      const toolbarRef = useRef(null)
-      const [toolbarOffset, setToolbarOffset] = useState({ x: 0, y: 0 })
+      const draftRef = useRef(draft)
+      draftRef.current = draft
+      const quotes = state.quotes
+      const hasQuotes = quotes.length > 0
+      const replies = quotes.filter((q) => hasText(q.reply)).length
+      const totalChars = quotes.reduce((sum, q) => sum + (q.chars ?? charCount(q.text)), 0)
+      const overLimit = quotes.length > MAX_QUOTES || totalChars > MAX_CHARS
+      const busy = phase !== 'plain'
 
-      /* ---- selection toolbar ---- */
-      useEffect(() => {
-        const compute = () => {
-          const sel = window.getSelection()
-          if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
-            setSelection(null)
-            return
-          }
-          const text = sel.toString().trim()
-          if (text === '') {
-            setSelection(null)
-            return
-          }
-          const node = sel.anchorNode
-          const element = node && node.nodeType === 1 ? node : node?.parentElement
-          if (element && element.closest('input, textarea, [contenteditable="true"], [data-qsc]')) {
-            setSelection(null)
-            return
-          }
-          const rect = sel.getRangeAt(0).getBoundingClientRect()
-          if (!rect || (rect.width === 0 && rect.height === 0)) {
-            setSelection(null)
-            return
-          }
-          setSelection({ text, x: rect.left + rect.width / 2, y: rect.top - 8 })
+      const send = useCallback(() => {
+        const current = getState(sessionId)
+        if (current.quotes.length === 0) return
+        if (phase !== 'plain') {
+          setState(sessionId, (s) => ({ ...s, notice: tr('tray_busy') }))
+          return
         }
-        const onUp = () => window.setTimeout(compute, 0)
-        document.addEventListener('mouseup', onUp)
-        document.addEventListener('selectionchange', compute)
+        const composed = composeMessage(current.quotes, draftRef.current)
+        try {
+          inputActions.setDraft(composed)
+        } catch {
+          return
+        }
+        setState(sessionId, (s) => ({ ...s, quotes: [], collapsed: false, notice: null }))
+        // 等编辑器把新草稿提交进状态，再走宿主自己的提交流水线。
+        window.requestAnimationFrame(() => {
+          window.setTimeout(() => {
+            try {
+              inputActions.submit()
+            } catch {
+              /* 提交失败时拼好的文字留在输入框里，不会丢 */
+            }
+          }, 0)
+        })
+      }, [inputActions, phase, sessionId])
+      const sendRef = useRef(send)
+      sendRef.current = send
+
+      // 托盘非空时接管本会话输入框的 Enter 与发送按钮：「引用 + 回复 + 草稿」作为一条消息发出。
+      useEffect(() => {
+        if (!hasQuotes) return undefined
+        const card = findComposerCard(rootRef.current)
+        if (card === null) return undefined
+        const onKey = (event) => {
+          if (event.key !== 'Enter' || event.shiftKey || event.altKey || event.isComposing || event.keyCode === 229) return
+          const target = event.target
+          if (!(target instanceof Element) || !target.closest('[contenteditable="true"]')) return
+          if (document.querySelector('[data-trigger-menu]')) return
+          if (draftRef.current.trim().startsWith('/')) return
+          event.preventDefault()
+          event.stopPropagation()
+          sendRef.current()
+        }
+        const onClick = (event) => {
+          const button = event.target instanceof Element ? event.target.closest('button[aria-busy]') : null
+          if (!button || !card.contains(button) || button.disabled || button.querySelector('rect')) return
+          event.preventDefault()
+          event.stopPropagation()
+          sendRef.current()
+        }
+        card.addEventListener('keydown', onKey, true)
+        card.addEventListener('click', onClick, true)
         return () => {
-          document.removeEventListener('mouseup', onUp)
-          document.removeEventListener('selectionchange', compute)
+          card.removeEventListener('keydown', onKey, true)
+          card.removeEventListener('click', onClick, true)
         }
-      }, [])
+      }, [hasQuotes])
 
-      /**
-       * A transformed (or filtered) ancestor turns `position: fixed` into a
-       * containing block, so viewport coordinates drift. Measure the real
-       * origin with a throwaway 0/0 placement and compensate. Layout effects
-       * run before paint, so nothing flickers.
-       */
-      useLayoutEffect(() => {
-        const node = toolbarRef.current
-        if (node === null) return
-        const saved = { left: node.style.left, top: node.style.top, transform: node.style.transform }
-        node.style.transform = 'none'
-        node.style.left = '0px'
-        node.style.top = '0px'
-        const rect = node.getBoundingClientRect()
-        node.style.left = saved.left
-        node.style.top = saved.top
-        node.style.transform = saved.transform
-        setToolbarOffset((current) =>
-          Math.abs(current.x - rect.left) < 1 && Math.abs(current.y - rect.top) < 1
-            ? current
-            : { x: rect.left, y: rect.top },
-        )
-      }, [selection, toolbarOffset.x, toolbarOffset.y])
-
-      const addQuote = useCallback((text) => {
-        const value = (text ?? '').trim()
-        if (value === '') return
-        const id = uid()
-        setQuotes((prev) => [...prev, { id, text: value, reply: '' }])
-        setFocusId(id)
-        setSelection(null)
-        window.getSelection()?.removeAllRanges()
-      }, [])
-
+      // 新引用进栈 / 点胶囊后聚焦对应回复框。
       useEffect(() => {
-        if (focusId === null) return
-        const node = replyRefs.current.get(focusId)
+        if (state.focusId === null) return
+        const node = replyRefs.current.get(state.focusId)
         if (node) {
           node.focus()
           node.scrollIntoView({ block: 'nearest' })
         }
-        setFocusId(null)
-      }, [focusId, quotes.length])
+        setState(sessionId, (s) => (s.focusId === null ? s : { ...s, focusId: null }))
+      }, [sessionId, state.focusId, state.collapsed])
 
-      const removeQuote = (id) => setQuotes((prev) => prev.filter((q) => q.id !== id))
+      useLayoutEffect(() => {
+        for (const node of replyRefs.current.values()) autosize(node, 19)
+      }, [quotes, state.collapsed])
+
+      if (!hasQuotes) return h('div', { ref: rootRef, hidden: true })
+
+      const removeQuote = (id) => setState(sessionId, (s) => ({ ...s, quotes: s.quotes.filter((q) => q.id !== id), notice: null }))
       const patchReply = (id, reply) =>
-        setQuotes((prev) => prev.map((q) => (q.id === id ? { ...q, reply } : q)))
+        setState(sessionId, (s) => ({ ...s, quotes: s.quotes.map((q) => (q.id === id ? { ...q, reply } : q)) }))
+      const toggle = () => setState(sessionId, (s) => ({ ...s, collapsed: !s.collapsed }))
+      const clear = () => setState(sessionId, (s) => ({ ...s, quotes: [], notice: null }))
+      const focusComposer = () => findComposerCard(rootRef.current)?.querySelector('[contenteditable="true"]')?.focus()
 
-      const canSend = quotes.length > 0
+      const head = h('div', { className: 'qsc-head' },
+        I.quote(),
+        h('b', null, tr('tray_title')),
+        h('span', { className: 'qsc-badge' }, String(quotes.length)),
+        h('span', null, state.collapsed ? tr('tray_subCollapsed', { n: replies }) : tr('tray_sub')),
+        h('span', { className: 'qsc-head-actions' },
+          h('button', {
+            type: 'button', className: 'qsc-icon-btn', onClick: toggle,
+            title: state.collapsed ? tr('tray_expand') : tr('tray_collapse'),
+            'aria-label': state.collapsed ? tr('tray_expand') : tr('tray_collapse'),
+          }, state.collapsed ? I.chevronUp() : I.chevronDown()),
+          h('button', { type: 'button', className: 'qsc-icon-btn danger', title: tr('tray_clear'), 'aria-label': tr('tray_clear'), onClick: clear }, I.trash())))
 
-      /** The host composer draft, so the tray can send it together with the quotes. */
-      const readDraft = useCallback(() => {
-        const sessionId = currentSessionId(ctx)
-        if (sessionId === undefined) return { sessionId, input: undefined, draft: '' }
-        try {
-          const scope = ctx.sessions.scope(sessionId)
-          const input = scope === undefined ? undefined : ctx.conversation.input.for(scope)
-          const draft = input === undefined ? '' : (input.state.getSnapshot().draft ?? '')
-          return { sessionId, input, draft }
-        } catch {
-          return { sessionId, input: undefined, draft: '' }
-        }
-      }, [ctx])
+      const meta = (quote) => {
+        const label = sourceLabel(quote.source)
+        return [label === '' ? tr('src_main') : label, tr('src_chars', { n: quote.chars ?? charCount(quote.text) })].join(' · ')
+      }
 
-      const send = useCallback(async () => {
-        if (busy || !canSend) return
-        const { sessionId, input, draft } = readDraft()
-        if (sessionId === undefined) return
-        const composed = composeMessage(quotes, draft)
-        setBusy(true)
-        const result = await call('send', { sessionId, quotes, text: draft })
-        setBusy(false)
-        if (result.ok && result.value?.delivered) {
-          setQuotes([])
-          try {
-            input?.setDraft('')
-          } catch {
-            /* draft cleanup is best effort */
-          }
+      const onQuoteClick = (quote) => {
+        if (quote.source?.kind === 'side') {
+          openSideTab(sessionId)
           return
         }
-        // Fallback: hand the composed text to the composer draft so it is not lost.
-        try {
-          if (input !== undefined) {
-            input.setDraft(draft === '' ? composed : `${draft}\n\n${composed}`)
-            setQuotes([])
-          }
-        } catch {
-          /* leave the tray intact when neither path works */
-        }
-      }, [busy, canSend, quotes, readDraft])
+        if (!locateOriginal(quote.text)) setState(sessionId, (s) => ({ ...s, notice: tr('tray_locateFail') }))
+      }
 
-      useEffect(() => {
-        const onKey = (event) => {
-          if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && canSend) {
-            event.preventDefault()
-            void send()
-          }
-          if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === 'c') {
-            const text = window.getSelection()?.toString().trim() ?? ''
-            if (text !== '') {
-              event.preventDefault()
-              addQuote(text)
-            }
-          }
-        }
-        document.addEventListener('keydown', onKey)
-        return () => document.removeEventListener('keydown', onKey)
-      }, [addQuote, canSend, send])
-
-      /* ---- side chat ---- */
-      const askSide = useCallback(
-        async (text) => {
-          const value = (text ?? '').trim()
-          if (value === '') return
-          const parentSessionId = currentSessionId(ctx)
-          if (parentSessionId === undefined) return
-          setSideLog((prev) => [...prev, { role: 'me', text: value }])
-          setSideOpen(true)
-          if (sideChildId === null) {
-            const result = await call('side.start', { parentSessionId, text: value })
-            if (result.ok && result.value?.childId) setSideChildId(result.value.childId)
-            return
-          }
-          await call('side.ask', { childId: sideChildId, text: value })
-        },
-        [ctx, sideChildId],
-      )
-
-      useEffect(() => {
-        if (!sideOpen || sideChildId === null) return
-        let alive = true
-        const tick = async () => {
-          const result = await call('side.state', { childId: sideChildId })
-          if (!alive || !result.ok) return
-          const { running, text } = result.value ?? {}
-          setSideRunning(Boolean(running))
-          if (typeof text === 'string' && text !== '') {
-            setSideLog((prev) => {
-              const next = prev.slice()
-              const last = next[next.length - 1]
-              if (last && last.role === 'ai' && last.text === text) return prev
-              if (last && last.role === 'ai') {
-                next[next.length - 1] = { role: 'ai', text }
-              } else {
-                next.push({ role: 'ai', text })
-              }
-              return next
-            })
-          }
-        }
-        void tick()
-        const timer = window.setInterval(tick, 1200)
-        return () => {
-          alive = false
-          window.clearInterval(timer)
-        }
-      }, [sideChildId, sideOpen])
-
-      /* ---- render ---- */
-      const lastAssistant = useMemo(() => {
-        for (let i = sideLog.length - 1; i >= 0; i -= 1) {
-          if (sideLog[i].role === 'ai') return sideLog[i].text
-        }
-        return ''
-      }, [sideLog])
-
-      const toolbar =
-        selection === null
-          ? null
-          : h(
-              'div',
-              {
-                className: 'qsc-toolbar',
-                ref: toolbarRef,
-                style: { left: selection.x - toolbarOffset.x, top: selection.y - toolbarOffset.y },
-              },
-              h(
-                'button',
-                { type: 'button', className: 'qsc-tb primary', onMouseDown: (e) => e.preventDefault(), onClick: () => addQuote(selection.text) },
-                '引用到主对话 ⌘⇧C',
-              ),
-              h(
-                'button',
-                {
-                  type: 'button',
-                  className: 'qsc-tb',
-                  onMouseDown: (e) => e.preventDefault(),
-                  onClick: () => {
-                    void askSide(selection.text)
-                    setSelection(null)
-                    window.getSelection()?.removeAllRanges()
-                  },
-                },
-                '在侧聊里问',
-              ),
-            )
-
-      const sidePanel = !sideOpen
-        ? null
-        : h(
-            'div',
-            { className: 'qsc-side' },
-            h(
-              'div',
-              { className: 'qsc-side-head' },
-              h('span', { className: sideRunning ? 'qsc-dot on' : 'qsc-dot' }),
-              '边做边聊',
-              h(
-                'button',
-                { type: 'button', className: 'qsc-icon', style: { marginLeft: 'auto' }, onClick: () => setSideOpen(false) },
-                '×',
-              ),
-            ),
-            h(
-              'div',
-              { className: 'qsc-side-body' },
-              sideLog.length === 0
-                ? h('div', { className: 'qsc-msg empty' }, '主对话在跑的时候，这里可以随便问，答案不会进主对话。')
-                : sideLog.map((entry, index) =>
-                    entry.role === 'me'
-                      ? h('div', { key: `m${index}`, className: 'qsc-msg me' }, entry.text)
-                      : h('div', { key: `a${index}`, className: 'qsc-msg ai' }, entry.text),
-                  ),
-              lastAssistant !== ''
-                ? h(
-                    'button',
-                    {
-                      type: 'button',
-                      className: 'qsc-bring',
-                      onClick: () => {
-                        addQuote(lastAssistant)
-                        setSideOpen(false)
-                      },
-                    },
-                    '引用到主对话',
-                  )
-                : null,
-            ),
-            h(
-              'div',
-              { className: 'qsc-side-foot' },
-              h('textarea', {
-                className: 'qsc-side-input',
-                placeholder: '问点别的… ⌘↵ 发送',
-                value: sideInput,
-                onChange: (e) => setSideInput(e.target.value),
-                onKeyDown: (e) => {
-                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                    e.preventDefault()
-                    const value = sideInput
-                    setSideInput('')
-                    void askSide(value)
-                  }
-                },
-              }),
-            ),
-          )
-
-      return h(
-        'div',
-        { 'data-qsc': '' },
-        h('style', null, CSS),
-        toolbar,
-        sidePanel,
-        quotes.length === 0
-          ? null
-          : h(
-              'div',
-              { className: 'qsc-tray' },
-              h(
-                'div',
-                { className: 'qsc-head' },
-                h('b', null, '本次引用'),
-                h('span', { className: 'qsc-count' }, String(quotes.length)),
-                h('span', null, '每条可单独回复 · 一起发送'),
-                h(
-                  'span',
-                  { className: 'qsc-head-actions' },
-                  h(
-                    'button',
-                    {
-                      type: 'button',
-                      className: 'qsc-icon',
-                      title: '清空',
-                      onClick: () => setQuotes([]),
-                    },
-                    '⌫',
-                  ),
-                ),
-              ),
-              quotes.map((quote, index) =>
-                h(
-                  'div',
-                  { className: 'qsc-item', key: quote.id },
-                  h(
-                    'div',
-                    { className: 'qsc-quote' },
-                    h('span', { className: 'qsc-num' }, String(index + 1)),
-                    h(
-                      'div',
-                      { style: { flex: '1 1 auto', minWidth: 0 } },
-                      h('div', { className: 'qsc-text' }, quote.text),
-                      h('div', { className: 'qsc-meta' }, quote.source ?? '选中文字'),
-                    ),
-                    h(
-                      'button',
-                      {
-                        type: 'button',
-                        className: 'qsc-x',
-                        title: '移除这条引用',
-                        onClick: () => removeQuote(quote.id),
-                      },
-                      '×',
-                    ),
-                  ),
+      const body = state.collapsed
+        ? h('div', { className: 'qsc-collapsed' },
+            quotes.slice(-2).map((quote) =>
+              h('div', { key: quote.id, className: 'qsc-collapsed-row' },
+                h('span', { className: 'qsc-num' }, String(quotes.indexOf(quote) + 1)),
+                h('span', { className: 'txt' }, `${quote.text.replace(/\s+/g, ' ')}${hasText(quote.reply) ? `  ↳ ${quote.reply.trim()}` : ''}`))),
+            quotes.length > 2
+              ? h('button', { type: 'button', className: 'qsc-collapsed-more', onClick: toggle }, tr('tray_more', { n: quotes.length - 2 }))
+              : null)
+        : h('div', { className: 'qsc-list' },
+            quotes.map((quote, index) =>
+              h('div', { className: 'qsc-item', key: quote.id },
+                h('div', { className: 'qsc-quote' },
+                  h('span', { className: 'qsc-num' }, String(index + 1)),
+                  h('div', { className: 'qsc-quote-body' },
+                    h('div', { className: 'qsc-text', title: quote.text, onClick: () => onQuoteClick(quote) }, quote.text),
+                    h('div', { className: 'qsc-meta' }, meta(quote))),
+                  h('button', { type: 'button', className: 'qsc-icon-btn danger', title: tr('tray_remove'), 'aria-label': tr('tray_remove'), onClick: () => removeQuote(quote.id) }, I.close())),
+                h('label', { className: hasText(quote.reply) ? 'qsc-reply-row filled' : 'qsc-reply-row' },
+                  h('span', { className: 'qsc-reply-label' }, tr('tray_reply')),
                   h('textarea', {
                     ref: (node) => {
                       if (node) replyRefs.current.set(quote.id, node)
@@ -554,64 +984,453 @@ window.__ModuleLoader__.load({
                     },
                     className: 'qsc-reply',
                     rows: 1,
-                    placeholder: '针对这段说点什么…（可留空，只作为上下文）',
+                    placeholder: tr('tray_placeholder'),
                     value: quote.reply,
-                    onChange: (e) => patchReply(quote.id, e.target.value),
+                    onChange: (e) => {
+                      patchReply(quote.id, e.target.value)
+                      autosize(e.target, 19)
+                    },
                     onKeyDown: (e) => {
                       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                         e.preventDefault()
-                        void send()
+                        send()
+                        return
                       }
-                      if (e.key === 'Tab' && !e.shiftKey) {
+                      if (e.key !== 'Tab') return
+                      if (!e.shiftKey) {
+                        e.preventDefault()
                         const next = quotes[index + 1]
-                        if (next) {
-                          e.preventDefault()
-                          replyRefs.current.get(next.id)?.focus()
-                        }
+                        if (next) replyRefs.current.get(next.id)?.focus()
+                        else focusComposer()
+                      } else if (quotes[index - 1]) {
+                        e.preventDefault()
+                        replyRefs.current.get(quotes[index - 1].id)?.focus()
                       }
                     },
-                  }),
-                ),
-              ),
-              h(
-                'div',
-                { className: 'qsc-foot' },
-                h('span', null, '⌘⇧C 继续添加'),
-                h('span', null, 'Tab 下一条'),
-                h(
-                  'span',
-                  { className: 'qsc-send-hint' },
-                  `${quotes.length} 条引用将随消息发出`,
-                ),
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'qsc-send',
-                    disabled: !canSend || busy,
-                    onClick: () => void send(),
-                  },
-                  busy ? '发送中…' : '一起发送',
-                ),
-              ),
-            ),
-      )
+                  })))))
+
+      const notices = [state.notice, overLimit ? tr('tray_overLimit', { max: MAX_QUOTES }) : null].filter(Boolean)
+
+      return h('div', { ref: rootRef, className: 'qsc-root', 'data-qsc-tray': '' },
+        h('div', { className: 'qsc-tray' },
+          head,
+          body,
+          notices.map((text) => h('div', { key: text, className: 'qsc-notice' }, text)),
+          h('div', { className: 'qsc-foot' },
+            h('span', null, tr('tray_hintAdd')),
+            h('span', { className: 'sep' }, '·'),
+            h('span', null, tr('tray_hintTab')),
+            h('button', { type: 'button', className: 'qsc-send', disabled: busy, title: tr('tray_hintSend'), onClick: send },
+              I.up(),
+              busy ? tr('tray_sending') : replies > 0
+                ? tr('tray_send', { q: quotes.length, r: replies })
+                : tr('tray_sendNoReply', { q: quotes.length })))))
     }
 
+    /* ------------------------------------------------------------------ */
+    /* 输入框工具行胶囊（conversation.input.right）                          */
+    /* ------------------------------------------------------------------ */
+
+    function ComposerChip(props) {
+      const { sessionId } = props
+      const state = useSessionState(sessionId)
+      if (state.quotes.length === 0) return null
+      const replies = state.quotes.filter((q) => hasText(q.reply)).length
+      return h('button', {
+        type: 'button',
+        className: 'qsc-chip',
+        title: tr('chip_title'),
+        onMouseDown: (e) => e.preventDefault(),
+        onClick: () => {
+          const target = state.quotes.find((q) => !hasText(q.reply)) ?? state.quotes[0]
+          setState(sessionId, (s) => ({ ...s, collapsed: false, focusId: target.id }))
+        },
+      }, I.quote(), tr('chip_label', { q: state.quotes.length, r: replies }))
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* 选区工具条（conversation.chat.text-interaction）                      */
+    /* ------------------------------------------------------------------ */
+
+    function SelectionToolbar(props) {
+      const { sessionId, readText, dismiss, clearSelection } = props
+      const state = useSessionState(sessionId)
+      const infoRef = useRef(null)
+      if (infoRef.current === null) infoRef.current = describeSelection()
+
+      const quote = useCallback(() => {
+        const text = readText()
+        if (!text) return
+        addQuote(sessionId, text, { kind: 'main', ...infoRef.current })
+        clearSelection()
+        dismiss()
+      }, [clearSelection, dismiss, readText, sessionId])
+
+      useEffect(() => {
+        const onKey = (event) => {
+          if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === 'c') {
+            event.preventDefault()
+            event.stopPropagation()
+            quote()
+          }
+        }
+        document.addEventListener('keydown', onKey, true)
+        return () => document.removeEventListener('keydown', onKey, true)
+      }, [quote])
+
+      const keep = (e) => e.preventDefault()
+      return h('div', { className: 'qsc-tb', role: 'toolbar' },
+        state.quotes.length > 0 ? h('span', { className: 'qsc-tb-count' }, tr('tb_count', { n: state.quotes.length })) : null,
+        h('button', { type: 'button', className: 'qsc-tb-btn primary', onMouseDown: keep, onClick: quote },
+          I.quote(), tr('tb_quote'), h('span', { className: 'qsc-kbd' }, '⌘⇧C')),
+        h('button', {
+          type: 'button',
+          className: 'qsc-tb-btn',
+          onMouseDown: keep,
+          onClick: () => {
+            const text = readText()
+            clearSelection()
+            dismiss()
+            askInSide(sessionId, text)
+          },
+        }, tr('tb_ask')),
+        h('button', {
+          type: 'button',
+          className: 'qsc-tb-btn',
+          title: tr('tb_copy'),
+          'aria-label': tr('tb_copy'),
+          onMouseDown: keep,
+          onClick: () => {
+            const text = readText()
+            if (text) void copyText(text)
+            dismiss()
+          },
+        }, I.copy()))
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* 已发送消息里的引用块（conversation.user.text.node）                   */
+    /* ------------------------------------------------------------------ */
+
+    function QuoteMessageNode(props) {
+      const data = props.node?.data ?? {}
+      let tag = null
+      if (data.index > 0) tag = data.label ? `${tr('msg_quote', { n: data.index })} · ${data.label}` : tr('msg_quote', { n: data.index })
+      const jump = () => locateOriginal(data.quote)
+      return h('span', { className: 'qsc-msg-block' },
+        h('span', {
+          className: 'qsc-msg-quote',
+          title: tr('msg_locate'),
+          role: 'button',
+          tabIndex: 0,
+          onClick: jump,
+          onKeyDown: (e) => {
+            if (e.key === 'Enter') jump()
+          },
+        },
+        tag === null ? null : h('span', { className: 'qsc-msg-tag' }, tag),
+        h('span', { className: 'qsc-msg-text' }, data.quote)),
+        data.reply ? h('span', { className: 'qsc-msg-reply' }, data.reply) : null)
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* 侧聊标签页（sidebar.right.pane.tab）                                  */
+    /* ------------------------------------------------------------------ */
+
+    function QuestionText({ text }) {
+      // 以「> 」起头的连续行是带过来的上下文，显示成引用样式；引导语「针对主对话里的这段：」不再重复显示。
+      const segments = []
+      for (const line of String(text ?? '').split('\n')) {
+        const quoted = line.startsWith('> ') || line === '>'
+        const last = segments[segments.length - 1]
+        const value = quoted ? line.replace(/^> ?/u, '') : line
+        if (last && last.quoted === quoted) last.lines.push(value)
+        else segments.push({ quoted, lines: [value] })
+      }
+      const intro = `${tr('side_context')}：`
+      return h('span', null, segments.map((seg, i) => {
+        if (seg.quoted) return h('span', { key: i, className: 'qsc-q-quote' }, seg.lines.join('\n'))
+        const body = seg.lines.filter((l) => l.trim() !== intro).join('\n').trim()
+        return body === '' ? null : h('span', { key: i }, body)
+      }))
+    }
+
+    function ExchangeCard({ sessionId, item }) {
+      const [copied, setCopied] = useState(false)
+      let status
+      if (item.failed) status = h('span', { className: 'qsc-pill err' }, tr('side_failed'))
+      else if (item.answering) status = h('span', { className: 'qsc-pill on' }, h('span', { className: 'qsc-dot' }), tr('side_answering'))
+      else if (item.answer) status = h('span', { className: 'qsc-pill ok' }, tr('side_answered'))
+      else status = h('span', { className: 'qsc-pill' }, tr('side_noAnswer'))
+      const done = Boolean(item.answer) && !item.answering
+      return h('div', { className: 'qsc-card' },
+        h('div', { className: 'qsc-card-head' },
+          h('span', { className: 'qsc-avatar' }, tr('side_you').slice(0, 1)),
+          h('span', null, `${tr('side_label')} · ${clock(item.time)}`),
+          status),
+        h('div', { className: 'qsc-q' },
+          h('span', { className: 'qsc-q-tag' }, tr('side_ask')),
+          item.summary ? h('span', null, tr('side_summary')) : h(QuestionText, { text: item.question })),
+        item.failed
+          ? h('div', { className: 'qsc-side-error' }, item.failed)
+          : item.answer
+            ? h('div', { className: 'qsc-a', 'data-qsc-answer': '' }, item.answer)
+            : item.answering ? h('div', { className: 'qsc-a muted' }, '…') : null,
+        h('div', { className: 'qsc-card-actions' },
+          item.failed
+            ? h('button', { type: 'button', className: 'qsc-act primary', onClick: () => retryPending(sessionId, item.pendingId) }, tr('side_retry'))
+            : null,
+          done ? h('button', { type: 'button', className: 'qsc-act primary', onClick: () => addQuote(sessionId, item.answer, { kind: 'side', time: item.time }) }, I.bring(), tr('side_bring')) : null,
+          done && !item.summary ? h('button', { type: 'button', className: 'qsc-act', onClick: () => summarizeBack(sessionId, item.answer) }, tr('side_summary')) : null,
+          done
+            ? h('button', {
+                type: 'button',
+                className: 'qsc-act ghost',
+                onClick: async () => {
+                  if (await copyText(item.answer)) {
+                    setCopied(true)
+                    window.setTimeout(() => setCopied(false), 1200)
+                  }
+                },
+              }, copied ? tr('side_copied') : tr('side_copy'))
+            : null))
+    }
+
+    function SideChatTab(props) {
+      const { sessionId, useSession } = props
+      const state = useSessionState(sessionId)
+      const side = state.side
+      const mainRunning = Boolean(useSession?.((s) => s.running))
+      const inputRef = useRef(null)
+      const bodyRef = useRef(null)
+      const [selBar, setSelBar] = useState(null)
+
+      // 打开时先拉一次（恢复刷新前的侧聊），回答中按间隔轮询。
+      useEffect(() => {
+        if (side.childId !== null) void refreshSide(sessionId)
+      }, [sessionId, side.childId])
+      useEffect(() => {
+        if (!side.running || side.childId === null) return undefined
+        const timer = window.setInterval(() => void refreshSide(sessionId), POLL_MS)
+        return () => window.clearInterval(timer)
+      }, [sessionId, side.running, side.childId])
+
+      useLayoutEffect(() => autosize(inputRef.current, 26), [side.draft])
+
+      const total = side.exchanges.length + side.pending.length
+      useEffect(() => {
+        const node = bodyRef.current
+        if (node) node.scrollTop = node.scrollHeight
+      }, [total, side.running])
+
+      const items = side.exchanges.map((ex, index) => ({
+        key: `x${index}`,
+        question: ex.question,
+        answer: ex.answer,
+        summary: ex.summary,
+        time: ex.time,
+        answering: index === side.exchanges.length - 1 && side.running && !ex.answer && side.pending.length === 0,
+      }))
+      for (const p of side.pending) {
+        items.push({ key: p.id, pendingId: p.id, question: p.question, answer: '', summary: p.summary, time: p.time, answering: p.failed === null, failed: p.failed })
+      }
+
+      const submit = () => {
+        const typed = side.draft.trim()
+        if (typed === '' && side.context === null) return
+        const contextBlock = side.context === null
+          ? ''
+          : `${tr('side_context')}：\n${side.context.split('\n').map((l) => `> ${l}`).join('\n')}\n\n`
+        patchSide(sessionId, { draft: '', context: null })
+        void sendSide(sessionId, `${contextBlock}${typed}`)
+      }
+
+      const onBodyMouseUp = () => {
+        window.setTimeout(() => {
+          const sel = window.getSelection()
+          const body = bodyRef.current
+          if (!sel || sel.isCollapsed || sel.rangeCount === 0 || !body) {
+            setSelBar(null)
+            return
+          }
+          const text = sel.toString().trim()
+          const range = sel.getRangeAt(0)
+          const anchor = range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement
+          if (text === '' || !anchor?.closest('[data-qsc-answer]') || !body.contains(anchor)) {
+            setSelBar(null)
+            return
+          }
+          const rect = range.getBoundingClientRect()
+          const box = body.parentElement.getBoundingClientRect()
+          setSelBar({ text, x: rect.left + rect.width / 2 - box.left, y: rect.top - box.top })
+        }, 0)
+      }
+
+      const selAction = (fn) => ({
+        type: 'button',
+        onMouseDown: (e) => e.preventDefault(),
+        onClick: () => {
+          fn(selBar.text)
+          setSelBar(null)
+          window.getSelection()?.removeAllRanges()
+        },
+      })
+
+      return h('div', { className: 'qsc-side' },
+        h('div', { className: 'qsc-side-head' },
+          h('div', { className: 'qsc-side-title' },
+            I.chat(),
+            tr('side_title'),
+            h('span', { className: mainRunning ? 'qsc-pill on' : 'qsc-pill' }, h('span', { className: 'qsc-dot' }), mainRunning ? tr('side_mainRunning') : tr('side_mainIdle'))),
+          h('div', { className: 'qsc-side-desc' }, I.info(), tr('side_desc'))),
+        h('div', { className: 'qsc-side-body', ref: bodyRef, onMouseUp: onBodyMouseUp, onScroll: () => setSelBar(null) },
+          mainRunning ? h('div', { className: 'qsc-banner' }, I.sparkle(), tr('side_banner')) : null,
+          items.length === 0 ? h('div', { className: 'qsc-empty' }, tr('side_empty')) : null,
+          items.map((item) => h(ExchangeCard, { key: item.key, sessionId, item })),
+          side.notice ? h('div', { className: 'qsc-side-notice' }, side.notice) : null,
+          h('div', { className: 'qsc-composer' },
+            h('div', { className: 'qsc-composer-head' },
+              h('span', { className: 'qsc-avatar' }, tr('side_ask')),
+              h('b', null, tr('side_pendingTitle')),
+              h('span', null, `· ${tr('side_pendingSub')}`),
+              side.childId !== null && !side.running
+                ? h('span', { className: 'qsc-pill on' }, h('span', { className: 'qsc-dot' }), tr('side_canContinue'))
+                : null),
+            side.context !== null
+              ? h('div', { className: 'qsc-context' },
+                  h('span', { className: 'txt' }, side.context),
+                  h('button', { type: 'button', className: 'qsc-icon-btn', title: tr('side_removeContext'), 'aria-label': tr('side_removeContext'), onClick: () => patchSide(sessionId, { context: null }) }, I.close()))
+              : null,
+            h('div', { className: 'qsc-input-row' },
+              h('textarea', {
+                ref: inputRef,
+                className: 'qsc-side-input',
+                'data-qsc-side-input': sessionId,
+                rows: 1,
+                placeholder: tr('side_placeholder'),
+                value: side.draft,
+                onChange: (e) => patchSide(sessionId, { draft: e.target.value }),
+                onKeyDown: (e) => {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+                    e.preventDefault()
+                    if (!side.running) submit()
+                  }
+                },
+              }),
+              side.running
+                ? h('button', {
+                    type: 'button',
+                    className: 'qsc-round stop',
+                    title: tr('side_stop'),
+                    'aria-label': tr('side_stop'),
+                    onClick: () => {
+                      if (side.childId !== null) void call('side.stop', { childId: side.childId }).then(() => refreshSide(sessionId))
+                    },
+                  }, I.stop())
+                : h('button', {
+                    type: 'button',
+                    className: 'qsc-round',
+                    title: tr('side_send'),
+                    'aria-label': tr('side_send'),
+                    disabled: side.draft.trim() === '' && side.context === null,
+                    onClick: submit,
+                  }, I.up())),
+            h('label', { className: 'qsc-check', title: tr('side_lookupHint') },
+              h('input', { type: 'checkbox', checked: side.lookup, onChange: (e) => patchSide(sessionId, { lookup: e.target.checked }) }),
+              tr('side_lookup')))),
+        selBar === null
+          ? null
+          : h('div', { className: 'qsc-sel-bar', style: { left: selBar.x, top: selBar.y } },
+              h('div', { className: 'qsc-tb', role: 'toolbar' },
+                h('button', { className: 'qsc-tb-btn primary', ...selAction((text) => addQuote(sessionId, text, { kind: 'side', time: Date.now() })) }, tr('side_bring')),
+                h('button', { className: 'qsc-tb-btn', ...selAction((text) => summarizeBack(sessionId, text)) }, tr('side_summary')),
+                h('button', { className: 'qsc-tb-btn', ...selAction((text) => void copyText(text)) }, tr('side_copy')))),
+        h('div', { className: 'qsc-side-foot' },
+          h('span', null, tr('side_footer', { n: total, state: mainRunning ? tr('side_mainRunning') : tr('side_mainIdle') })),
+          h('button', {
+            type: 'button',
+            className: 'qsc-icon-btn',
+            title: tr('side_reset'),
+            'aria-label': tr('side_reset'),
+            disabled: side.running,
+            onClick: () => patchSide(sessionId, (s) => ({ ...emptySide(), lookup: s.lookup })),
+          }, I.newChat())))
+    }
+
+    function SideChatTitle() {
+      return h('span', null, tr('side_title'))
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* 装配                                                                */
+    /* ------------------------------------------------------------------ */
+
     return {
-      inject: ['slots'],
+      inject: ['slots', 'locale', 'uiConversation'],
       apply(ctx) {
-        ctx.slots.inject('conversation.composer.dock', () =>
-          ctx.slots.register(
-            {
-              name: 'conversation.composer.dock',
-              id: 'quote-side-chat',
-              order: 10,
-              inject: () => ({ ctx }),
-            },
-            QuoteDock,
-          ),
-        )
+        ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'quote-side-chat: locale')
+        const bound = ctx.locale.bind(NS)
+        tr = (key, params) => {
+          try {
+            const value = bound(key, params)
+            if (typeof value === 'string' && value !== '' && !value.endsWith(key)) return value
+          } catch {
+            /* 回落到内置中文 */
+          }
+          return format(zh[key] ?? key, params)
+        }
+
+        ctx.effect(() => {
+          const tag = document.createElement('style')
+          tag.dataset.plugin = PACKAGE
+          tag.textContent = CSS_TEXT
+          document.head.appendChild(tag)
+          return () => tag.remove()
+        }, 'quote-side-chat: styles')
+
+        // 托盘：输入框卡片上方。
+        ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
+          name: 'conversation.input.dock', id: 'quote-side-chat', order: 10, locale: NS,
+        }, QuoteTray))
+
+        // 输入框工具行里的「引用 N · 回复 M」。
+        ctx.slots.inject('conversation.input.right', () => ctx.slots.register({
+          name: 'conversation.input.right', id: 'quote-side-chat', order: 10, locale: NS,
+        }, ComposerChip))
+
+        // 选区工具条：宿主负责定位、滚动跟随与收起。
+        ctx.effect(() => ctx.uiConversation.interactions.register({
+          id: INTERACTION_ID,
+          onInteraction(request) {
+            if (request.trigger === 'selection' && request.hasSelection) request.open()
+          },
+        }), 'quote-side-chat: text interaction')
+        ctx.slots.inject('conversation.chat.text-interaction', () => ctx.slots.register({
+          name: 'conversation.chat.text-interaction', key: INTERACTION_ID, locale: NS,
+        }, SelectionToolbar))
+
+        // 已发送消息：成对渲染「引用 + 回复」，点击跳回原文。
+        ctx.uiConversation.userText.register({ id: TEXT_RULE_ID, order: -20, match: (text, from) => matchQuoteBlock(text, from) })
+        ctx.slots.inject('conversation.user.text.node', () => ctx.slots.register({
+          name: 'conversation.user.text.node', key: TEXT_RULE_ID, priority: 100, locale: NS,
+        }, QuoteMessageNode))
+
+        // 侧聊：右侧栏标签页。右侧栏不可用时只缺这一块，其余照常。
+        ctx.inject(['sidebarRight', 'sidebarRightTabs'], (scoped) => {
+          host.sidebarRight = scoped.sidebarRight
+          scoped.effect(() => () => {
+            host.sidebarRight = undefined
+          }, 'quote-side-chat: sidebar handle')
+          scoped.effect(() => scoped.sidebarRightTabs.register({
+            id: TAB_ID, kind: TAB_KIND, priority: 'extension', title: () => tr('side_title'), keepMounted: true,
+          }), 'quote-side-chat: side tab type')
+          scoped.slots.inject('sidebar.right.pane.tab', () => scoped.slots.register({
+            name: 'sidebar.right.pane.tab', key: TAB_ID, locale: NS,
+          }, SideChatTab))
+          scoped.slots.inject('sidebar.right.pane.tab.title', () => scoped.slots.register({
+            name: 'sidebar.right.pane.tab.title', key: TAB_ID, locale: NS,
+          }, SideChatTitle))
+        })
       },
     }
   },

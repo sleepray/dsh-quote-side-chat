@@ -1,59 +1,42 @@
 /**
- * dsh-quote-side-chat — Host half.
+ * dsh-quote-side-chat —— Host 侧。
  *
- * Exposes one JSON API under /quote-chat/api:
- *   - send         : deliver a composed user message (text + quote blocks) to
- *                    an existing main-conversation agent.
- *   - side.start   : create a hidden ordinary side session for this plugin and
- *                    ask the first question in it.
- *   - side.ask     : continue a side session.
- *   - side.stop    : cancel the side session's current turn.
- *   - side.state   : running flag + last assistant text, for polling.
+ * 主对话的「一起发送」走宿主输入框自己的提交流水线（浏览器侧 setDraft + submit），
+ * 这里只负责边做边聊的侧聊会话。对浏览器暴露一条精确路由：
  *
- * Side sessions follow the pattern proven by dsh-side-chat-plus: an ORDINARY
- * session (no `origin: 'subagent'`) whose `meta.parentSession` points at the
- * launching conversation, archived so it stays out of the session list, and
- * un-archived only while a turn runs (DSH rejects model steps for archived
- * sessions).
+ *   POST /api/quote-chat   body: { op, ... }
+ *     - side.start : 以主对话为父，建一个隐藏的普通会话，并问第一句
+ *     - side.ask   : 在已有侧聊里继续问
+ *     - side.stop  : 停止侧聊当前这一轮
+ *     - side.state : 运行状态 + 已落盘的问答列表（供浏览器轮询）
+ *
+ * 侧聊会话沿用 dsh-side-chat-plus 验证过的做法：普通会话（不带 origin: 'subagent'），
+ * meta.parentSession 指回主对话，平时归档以免出现在会话列表里，只在回合运行期间解档
+ * （DSH 拒绝为已归档会话执行模型步骤）。
  */
 
 import { randomUUID } from 'node:crypto'
 
 export const name = 'dsh-quote-side-chat'
 
-export const inject = ['webServer', 'agents', 'sessions', 'workspaceRegistry', 'sessionQuery']
+export const inject = ['connection', 'agents', 'workspaceRegistry', 'sessionQuery']
 
-const API_PREFIX = '/quote-chat/api'
-const SIDE_ARCHIVE_QUEUE = new Map()
+const ROUTE = '/api/quote-chat'
+
+/** 每条侧聊用户消息前面的说明行；读回日志时按这个前缀剥掉，只显示用户原话。 */
+const HEADER_RE = /^〔侧聊[^〕\n]*〕\n\n/u
+
+const ARCHIVE_QUEUE = new Map()
 const PENDING_TURNS = new Map()
 
-function writeJson(res, status, body) {
-  const text = JSON.stringify(body)
-  res.statusCode = status
-  res.setHeader('content-type', 'application/json; charset=utf-8')
-  res.setHeader('cache-control', 'no-store')
-  res.end(text)
+function json(status, body) {
+  return Response.json(body, { status, headers: { 'cache-control': 'no-store' } })
 }
 
-function ok(res, value) {
-  writeJson(res, 200, { ok: true, value })
-}
-
-function fail(res, status, code, message) {
-  writeJson(res, status, { ok: false, error: { code, message } })
-}
-
-async function readJsonBody(req) {
-  const chunks = []
-  let size = 0
-  for await (const chunk of req) {
-    size += chunk.length
-    if (size > 1024 * 1024) throw new Error('request body too large')
-    chunks.push(chunk)
-  }
-  const raw = Buffer.concat(chunks).toString('utf8')
-  if (raw.trim() === '') return {}
-  return JSON.parse(raw)
+function requireString(payload, key) {
+  const value = payload?.[key]
+  if (typeof value !== 'string' || value.trim() === '') throw new Error(`missing "${key}"`)
+  return value.trim()
 }
 
 function userMessage(text) {
@@ -65,35 +48,37 @@ function userMessage(text) {
   }
 }
 
-/** Compose the user-visible message body from quotes + replies + free text. */
-function composeMessage(quotes, text) {
-  const parts = []
-  for (let i = 0; i < quotes.length; i += 1) {
-    const quote = quotes[i]
-    const body = String(quote?.text ?? '').trim()
-    if (body === '') continue
-    const reply = String(quote?.reply ?? '').trim()
-    parts.push(`> [引用 ${i + 1}] ${body}`)
-    if (reply !== '') parts.push(`↳ 回复：${reply}`)
-    parts.push('')
-  }
-  const free = String(text ?? '').trim()
-  if (free !== '') parts.push(free)
-  return parts.join('\n').trim()
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-function requireString(payload, key) {
-  const value = payload?.[key]
-  if (typeof value !== 'string' || value.trim() === '') {
-    throw new Error(`missing "${key}"`)
-  }
-  return value.trim()
+/**
+ * 给侧聊消息加上说明行。
+ * @param {string} text 用户在侧聊里写的原话
+ * @param {{ lookup: boolean, parentSessionId: string, kind?: string }} options
+ */
+function framed(text, { lookup, parentSessionId, kind }) {
+  const tag = kind === 'summary' ? '侧聊·摘要' : '侧聊'
+  const rule = lookup
+    ? `这是用户在主对话旁边开的独立侧聊，回答不会进入主对话。需要时可以只读查看当前工作区文件，或参考主会话 @[主会话](dsh-session:${parentSessionId})；不要修改任何文件，回答尽量简洁。`
+    : '这是用户在主对话旁边开的独立侧聊，回答不会进入主对话。本轮不要调用任何工具，只根据下面的内容直接、简洁地回答。'
+  return `〔${tag}：${rule}〕\n\n${text}`
+}
+
+function textOf(content) {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n')
+    .trim()
 }
 
 function queueArchive(sessionId, op) {
-  const previous = SIDE_ARCHIVE_QUEUE.get(sessionId) ?? Promise.resolve()
+  const previous = ARCHIVE_QUEUE.get(sessionId) ?? Promise.resolve()
   const next = previous.then(op, op)
-  SIDE_ARCHIVE_QUEUE.set(sessionId, next.then(() => {}, () => {}))
+  ARCHIVE_QUEUE.set(sessionId, next.then(() => {}, () => {}))
   return next
 }
 
@@ -104,17 +89,26 @@ export function apply(ctx) {
   const unarchiveSide = (sessionId) => {
     const unarchive = ctx.workspaceRegistry.unarchiveSession
     if (typeof unarchive !== 'function') return Promise.resolve()
-    return queueArchive(sessionId, () => unarchive.call(ctx.workspaceRegistry, sessionId))
+    return queueArchive(sessionId, () => unarchive.call(ctx.workspaceRegistry, sessionId)).catch(() => {})
   }
 
   const settleTurn = (sessionId) => {
     const open = (PENDING_TURNS.get(sessionId) ?? 1) - 1
-    if (open > 0) {
-      PENDING_TURNS.set(sessionId, open)
-      return
+    PENDING_TURNS.set(sessionId, Math.max(0, open))
+    if (open <= 0) void archiveSide(sessionId)
+  }
+
+  /** 等回合真正开始后再等它结束；直接 whenIdle 可能在回合启动前就返回，导致过早归档。 */
+  const watchTurn = async (agent, sessionId) => {
+    try {
+      const started = Date.now()
+      while (agent.status !== 'running' && Date.now() - started < 5000) await sleep(60)
+      await agent.whenIdle()
+    } catch {
+      /* 回合异常结束也要归档 */
+    } finally {
+      settleTurn(sessionId)
     }
-    PENDING_TURNS.set(sessionId, 0)
-    void archiveSide(sessionId)
   }
 
   const deliverToSide = async (agent, sessionId, text) => {
@@ -126,129 +120,121 @@ export function apply(ctx) {
       settleTurn(sessionId)
       throw error
     }
-    void agent.whenIdle().then(
-      () => settleTurn(sessionId),
-      () => settleTurn(sessionId),
-    )
+    void watchTurn(agent, sessionId)
   }
 
-  /** Last assistant text found in the session log, for polling clients. */
-  const lastAssistantText = async (sessionId) => {
-    try {
-      const read = await ctx.sessionQuery.readSession(sessionId)
-      const events = read?.events ?? []
-      for (let i = events.length - 1; i >= 0; i -= 1) {
-        const event = events[i]
-        const content = event?.message?.content ?? event?.content
-        if (!Array.isArray(content)) continue
-        if (event?.role !== 'assistant' && event?.message?.role !== 'assistant') continue
-        const text = content
-          .filter((block) => block?.type === 'text' && typeof block.text === 'string')
-          .map((block) => block.text)
-          .join('\n')
-          .trim()
-        if (text !== '') return text
+  /** 从会话日志里读出「问 → 答」列表；答取两条用户消息之间最后一段非空助手文本。 */
+  const readExchanges = async (sessionId) => {
+    const read = await ctx.sessionQuery.readSession(sessionId)
+    const exchanges = []
+    for (const event of read?.events ?? []) {
+      if (event?.type === 'user/message') {
+        // 宿主注入的运行时上下文也是 user/message，但 source.kind 不是 'user'，不算侧聊里的提问。
+        if (event.data?.source?.kind !== 'user') continue
+        const raw = textOf(event.data?.content)
+        const summary = raw.startsWith('〔侧聊·摘要')
+        exchanges.push({
+          question: raw.replace(HEADER_RE, ''),
+          answer: '',
+          summary,
+          time: typeof event.time === 'number' ? event.time : undefined,
+        })
+      } else if (event?.type === 'assistant/message' && exchanges.length > 0) {
+        const text = textOf(event.data?.message?.content)
+        if (text !== '') exchanges[exchanges.length - 1].answer = text
       }
-    } catch {
-      /* transcript unavailable — report nothing rather than failing the poll */
     }
-    return ''
+    return exchanges
   }
 
-  const api = {
-    /** Deliver the composed message to an existing main-conversation agent. */
-    async send(payload) {
-      const sessionId = requireString(payload, 'sessionId')
-      const quotes = Array.isArray(payload?.quotes) ? payload.quotes : []
-      const text = composeMessage(quotes, payload?.text)
-      if (text === '') return { delivered: false, reason: 'empty' }
+  const parentCwd = (parent) => {
+    const header = parent?.session?.header
+    return header?.cwd ?? header?.meta?.cwd
+  }
 
-      const agent = ctx.agents.get(sessionId)
-      if (agent === undefined) return { delivered: false, reason: 'agent-unavailable', text }
-      try {
-        agent.followup(userMessage(text))
-        return { delivered: true, text }
-      } catch (error) {
-        return { delivered: false, reason: error instanceof Error ? error.message : String(error), text }
-      }
-    },
-
-    /** Create a hidden side session and ask the first question in it. */
+  const ops = {
     async 'side.start'(payload) {
       const parentSessionId = requireString(payload, 'parentSessionId')
       const text = requireString(payload, 'text')
       const parent = ctx.agents.get(parentSessionId)
-      if (parent === undefined) throw new Error('parent conversation is not live')
+      if (parent === undefined) throw new Error('主对话当前未加载，先在主对话里发一句再试')
 
       const selected = parent.model?.current?.()
+      const cwd = parentCwd(parent)
       const childId = `quote-chat-${randomUUID()}`
       const handle = await ctx.agents.create({
         sessionId: childId,
-        meta: { parentSession: parentSessionId },
+        meta: { parentSession: parentSessionId, ...(cwd === undefined ? {} : { cwd }) },
         agentOptions: {
           ...(selected?.provider === undefined ? {} : { provider: selected.provider }),
           ...(selected?.model === undefined ? {} : { model: selected.model }),
+          ...(selected?.reasoningEffort === undefined ? {} : { reasoningEffort: selected.reasoningEffort }),
         },
       })
       await archiveSide(childId)
-      await deliverToSide(handle.agent, childId, text)
+      await deliverToSide(handle.agent, childId, framed(text, {
+        lookup: payload?.lookup === true, parentSessionId, kind: payload?.kind,
+      }))
       return { childId }
     },
 
-    /** Continue an existing side session. */
     async 'side.ask'(payload) {
       const childId = requireString(payload, 'childId')
+      const parentSessionId = requireString(payload, 'parentSessionId')
       const text = requireString(payload, 'text')
       const agent = ctx.agents.get(childId)
-      if (agent === undefined) throw new Error('side session is not live')
-      await deliverToSide(agent, childId, text)
+      if (agent === undefined) throw new Error('side-session-gone')
+      await deliverToSide(agent, childId, framed(text, {
+        lookup: payload?.lookup === true, parentSessionId, kind: payload?.kind,
+      }))
       return { accepted: true }
     },
 
-    /** Cancel the running turn of a side session. */
     async 'side.stop'(payload) {
       const childId = requireString(payload, 'childId')
-      const agent = ctx.agents.get(childId)
-      if (agent !== undefined) {
-        agent.cancel({ kind: 'user' })
-      }
+      ctx.agents.get(childId)?.cancel({ kind: 'user' })
       return { accepted: true }
     },
 
-    /** Poll helper: running flag + latest assistant text. */
     async 'side.state'(payload) {
       const childId = requireString(payload, 'childId')
       const agent = ctx.agents.get(childId)
-      const running = agent !== undefined && agent.status === 'running'
-      return { running, text: await lastAssistantText(childId) }
+      const running = agent !== undefined
+        && (agent.status === 'running' || (PENDING_TURNS.get(childId) ?? 0) > 0)
+      let exchanges = []
+      try {
+        exchanges = await readExchanges(childId)
+      } catch {
+        /* 日志暂时读不到时只报运行状态，不让轮询失败 */
+      }
+      return { live: agent !== undefined, running, exchanges }
     },
   }
 
-  ctx.effect(() =>
-    ctx.webServer.register({
-      kind: 'prefix',
-      path: API_PREFIX,
-      handler: async (req, res) => {
-        if (req.method !== 'POST') {
-          fail(res, 405, 'method-error', 'POST only')
-          return
-        }
-        const pathname = new URL(req.url ?? '/', 'http://dsh.internal').pathname
-        const method = pathname.startsWith(`${API_PREFIX}/`)
-          ? decodeURIComponent(pathname.slice(API_PREFIX.length + 1))
-          : ''
-        const handler = Object.prototype.hasOwnProperty.call(api, method) ? api[method] : undefined
-        if (handler === undefined) {
-          fail(res, 404, 'not-found', `unknown method "${method}"`)
-          return
-        }
-        try {
-          const payload = await readJsonBody(req)
-          ok(res, await handler(payload))
-        } catch (error) {
-          fail(res, 400, 'bad-request', error instanceof Error ? error.message : String(error))
-        }
-      },
-    }),
-  )
+  ctx.effect(() => ctx.connection.fetch.register({
+    path: ROUTE,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      let payload
+      try {
+        payload = await request.json()
+      } catch {
+        return json(400, { ok: false, error: { code: 'bad-json', message: 'invalid JSON body' } })
+      }
+      const op = typeof payload?.op === 'string' ? payload.op : ''
+      const handler = Object.prototype.hasOwnProperty.call(ops, op) ? ops[op] : undefined
+      if (handler === undefined) {
+        return json(404, { ok: false, error: { code: 'not-found', message: `unknown op "${op}"` } })
+      }
+      try {
+        return json(200, { ok: true, value: await handler(payload) })
+      } catch (error) {
+        return json(400, {
+          ok: false,
+          error: { code: 'bad-request', message: error instanceof Error ? error.message : String(error) },
+        })
+      }
+    },
+  }), 'quote-side-chat: /api/quote-chat')
 }

@@ -1,6 +1,6 @@
 {
   "name": "dsh-quote-side-chat",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "DSH web plugin — quote text into a tray above the composer, reply to each quote inline, send them all in one message. Ships a side chat that keeps working while the main turn runs.",
   "private": false,
   "type": "module",
@@ -29,8 +29,12 @@
       "platform": "web",
       "immediately": true,
       "inject": [
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-ui-conversation",
-        "@deepseek-ai/dsh-client-locale"
+        "@deepseek-ai/dsh-client-ui-chat",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
       ]
     }
   },

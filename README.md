@@ -3,74 +3,65 @@
 > 中文说明见 [README.zh.md](./README.zh.md)
 
 Quote text from a conversation into a tray above the composer, reply to each
-quote inline, and send them all in one message — while a side chat keeps
-working next to the main turn.
+quote inline, and send them all as one message — while a side chat in the right
+sidebar keeps working next to the main turn.
 
-> 在对话里选中文字 → 引用到输入框上方的托盘 → 每条引用下面写一句回复（可留空）
-> → `⌘↵` 把「引用 + 各自回复 + 你打的字」作为**一条消息**发出。
-> 主对话在跑的时候，旁边还能开一个侧聊继续问，结论可以再引回托盘。
+![Design mockup · overview](docs/overview.png)
 
-![overview](docs/overview.png)
+> The three images are the v0.3 design mockups, not screenshots.
 
 ## Features
 
-- **Quote tray above the composer.** Select text, press `⌘⇧C` (or the floating
-  button). Quotes stack up; each one keeps its own reply box.
-- **Send together.** One send delivers every quote plus its inline reply plus
-  the text already in the composer, as a single user message.
-- **Empty reply is fine.** A quote without a reply is pure context.
-- **Side chat that does not block.** A small panel keeps its own hidden session
-  so you can ask something else while the main turn is still running; any answer
-  can be quoted back into the tray.
-- **Theme native.** Colors come from `--dsw-alias-*` tokens; light and dark both
-  work.
-
-![quotes](docs/quotes.png)
+- **Selection toolbar.** Select text in a message to get *Quote to main chat ⌘⇧C
+  / Ask in side chat / Copy*, plus a "N quoted" counter. The host positions and
+  dismisses it.
+- **Quote tray above the composer.** Each quote shows its number, the text
+  (two lines, full text on hover, click to jump back to the source), its source
+  and length, and its own reply box. Collapse, clear, and remove are supported.
+- **Send together.** While the tray has quotes, Enter and the send button in
+  the composer send *quotes + replies + composer text* as one message through
+  the host's own submit pipeline, so model, permissions, and queueing behave as
+  usual. A "Quotes N · Replies M" chip appears in the composer toolbar.
+- **Paired rendering.** Sent messages show each quote as a block with its reply
+  underneath; clicking a block jumps back to the original text.
+- **Side chat in the right sidebar.** Runs in its own hidden session and never
+  interrupts the main chat. Every answer can be brought back directly or
+  summarized first (the summary lands in the tray automatically). Stop and
+  retry are available.
+- **Look up when needed.** Off by default; when on, the side chat may read
+  workspace files and the main session, read-only.
+- **Theme and locale aware.** Colors come from `--dsw-alias-*` tokens; UI copy
+  ships in Chinese and English.
 
 ## Install
-
-From a checkout:
 
 ```bash
 dsh plugin install /absolute/path/to/dsh-quote-side-chat
 ```
 
-Or from npm once published:
-
-```bash
-dsh plugin install dsh-quote-side-chat
-```
-
-Then open **Plugins**, confirm the row is enabled, and start a new session.
+Then open **Plugins** and confirm the row is enabled. After upgrading, reload
+the window so the host picks up the new version.
 
 ## Usage
 
 | Action | How |
 |---|---|
-| Quote the selection | Select text → `引用到主对话`, or `⌘⇧C` |
-| Reply to one quote | Type in the box under that quote |
-| Move between reply boxes | `Tab` |
-| Send everything | `⌘↵` or **一起发送**, with your message typed in the normal composer |
-| Ask in the side chat | Select text → `在侧聊里问` |
-| Quote the side-chat answer back | **引用到主对话** in the side panel |
+| Quote the selection | Select text → *Quote to main chat*, or `⌘⇧C` |
+| Reply to one quote | Type in the box under that quote (`Enter` = newline) |
+| Move between reply boxes | `Tab` / `⇧Tab`; `Tab` on the last one returns to the composer |
+| Send everything | Enter / send button in the composer, `⌘↵` in a reply box, or the tray footer link |
+| Ask in the side chat | Select text → *Ask in side chat* |
+| Bring an answer back | *Bring back* / *Summarize & bring back* under the answer, or select part of it |
 
-## How sending works
+## Limitations
 
-The tray composes `quote → reply` blocks and posts them to the plugin's host
-route, which delivers one user message to the live agent of the current
-conversation. If that path is unavailable, the same composed text is written
-into the composer draft instead, so nothing is lost.
-
-## Limitations (v0.1)
-
-- The side chat is a floating panel owned by the plugin; it has no model or
-  permission picker yet and inherits the parent conversation's model.
-- Side sessions are archived so they stay out of the session list; a turn is
-  briefly un-archived while it runs.
-- Sending relies on `agent.followup()`; if the conversation is mid-turn the
-  message queues behind the running turn.
-
-![side chat](docs/side-chat.png)
+- Taking over Enter relies on the host composer's `data-composer-card` marker;
+  if that changes, use the tray footer link to send.
+- Only one plugin's selection toolbar shows per selection (host registry order).
+- Side sessions stay archived except while a turn runs; after a host restart a
+  new side session is started automatically.
+- With lookup off, "no tools" is a prompt instruction, not a permission rule.
+- Side-chat answers appear when the turn finishes; they are not streamed.
 
 ## License
 
