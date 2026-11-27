@@ -39,8 +39,9 @@ sidebar keeps working next to the main turn.
 dsh plugin install /absolute/path/to/dsh-quote-side-chat
 ```
 
-Then open **Plugins** and confirm the row is enabled. After upgrading, reload
-the window so the host picks up the new version.
+Then open **Plugins** and confirm the row is enabled. After upgrading, restart
+the app: the host half runs in the DSH service process, so reloading the window
+only updates the browser half.
 
 ## Usage
 

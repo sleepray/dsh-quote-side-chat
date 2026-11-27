@@ -112,6 +112,7 @@ window.__ModuleLoader__.load({
       side_summarizing: '正在摘要，完成后自动带回引用托盘…',
       side_brought: '已带回引用托盘',
       side_gone: '原侧聊会话已失效，已新开一个（之前的上下文不再保留）',
+      side_hostStale: '插件的 host 侧还是旧版本，没带上前后文。请重启 DeepSeek Harness（刷新窗口只更新浏览器侧）',
     }
 
     const en = {
@@ -182,6 +183,7 @@ window.__ModuleLoader__.load({
       side_summarizing: 'Summarizing; it will land in the quote tray when done…',
       side_brought: 'Added to the quote tray',
       side_gone: 'The previous side session expired; started a new one without its history',
+      side_hostStale: 'The plugin host half is outdated and dropped the surrounding text. Restart DeepSeek Harness (reloading the window only updates the browser half).',
     }
 
     function format(template, params) {
@@ -614,7 +616,9 @@ window.__ModuleLoader__.load({
         }
       }
       if (result.ok) {
-        patchSide(sessionId, { childId })
+        // 旧版 host 不认识 background 字段，会静默丢掉；这里提示用户重启宿主
+        const stale = background !== undefined && !(result.value?.features ?? []).includes('background')
+        patchSide(sessionId, stale ? { childId, notice: tr('side_hostStale') } : { childId })
         return
       }
       patchSide(sessionId, (side) => ({

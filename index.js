@@ -30,6 +30,9 @@ const ROUTE = '/api/quote-chat'
 const HEADER_RE = /^〔侧聊[^〕\n]*〕\n\n(?:〔所在消息前后文[^〕\n]*〕\n[\s\S]*?\n〔\/前后文〕\n\n)?/u
 const MAX_BACKGROUND = 4000
 
+/** 告诉浏览器侧这个 host 支持哪些可选字段；浏览器侧据此判断 host 是否还是旧版本。 */
+const FEATURES = ['background']
+
 const ARCHIVE_QUEUE = new Map()
 const PENDING_TURNS = new Map()
 
@@ -183,7 +186,7 @@ export function apply(ctx) {
       await deliverToSide(handle.agent, childId, framed(text, {
         lookup: payload?.lookup === true, parentSessionId, kind: payload?.kind, background: payload?.background,
       }))
-      return { childId }
+      return { childId, features: FEATURES }
     },
 
     async 'side.ask'(payload) {
@@ -195,7 +198,7 @@ export function apply(ctx) {
       await deliverToSide(agent, childId, framed(text, {
         lookup: payload?.lookup === true, parentSessionId, kind: payload?.kind, background: payload?.background,
       }))
-      return { accepted: true }
+      return { accepted: true, features: FEATURES }
     },
 
     async 'side.stop'(payload) {
