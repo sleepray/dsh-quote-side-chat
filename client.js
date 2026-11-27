@@ -18,6 +18,14 @@ window.__ModuleLoader__.load({
     const h = React.createElement
     const { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } = React
 
+    /** 宿主聊天正文用的 Markdown 组件；拿不到时侧聊回答退回纯文本。 */
+    let MarkdownText = null
+    try {
+      MarkdownText = require('@deepseek-ai/dsh-client-ui-primitives')?.MarkdownText ?? null
+    } catch {
+      MarkdownText = null
+    }
+
     const PACKAGE = 'dsh-quote-side-chat'
     const NS = 'quoteSideChat'
     const INTERACTION_ID = 'dsh-quote-side-chat'
@@ -99,6 +107,7 @@ window.__ModuleLoader__.load({
       side_empty: '主对话在跑的时候，这里可以随便问，答案不会进主对话；想用就「带回」到引用托盘。',
       side_context: '针对主对话里的这段',
       side_removeContext: '移除这段',
+      side_background: '另附所在消息的前后文 · {n} 字',
       side_summaryPrompt: '请把下面这段压缩成 1–3 句要点，方便引用回主对话。只输出要点本身：',
       side_summarizing: '正在摘要，完成后自动带回引用托盘…',
       side_brought: '已带回引用托盘',
@@ -168,6 +177,7 @@ window.__ModuleLoader__.load({
       side_empty: 'Ask anything here while the main turn runs. Answers stay out of the main chat until you bring them back.',
       side_context: 'About this part of the main chat',
       side_removeContext: 'Remove',
+      side_background: 'Plus surrounding text from that message · {n} chars',
       side_summaryPrompt: 'Compress the following into 1–3 key points to quote back into the main chat. Output only the points:',
       side_summarizing: 'Summarizing; it will land in the quote tray when done…',
       side_brought: 'Added to the quote tray',
@@ -356,6 +366,51 @@ window.__ModuleLoader__.load({
       }
     }
 
+    const BACKGROUND_BEFORE = 600
+    const BACKGROUND_AFTER = 1400
+
+    /**
+     * 取选区所在那条消息里、选区前后的一段正文，作为侧聊的背景。
+     * 只按块（段落 / 列表项 / 标题…）截取，不跨消息；整条不长时直接取整条。
+     * @returns {string | null}
+     */
+    function selectionBackground() {
+      try {
+        const sel = window.getSelection()
+        if (!sel || sel.rangeCount === 0) return null
+        const node = sel.getRangeAt(0).startContainer
+        const element = node.nodeType === 1 ? node : node.parentElement
+        const source = element?.closest('[data-text-interaction-source]')
+        if (!source) return null
+        // 只取最外层的块，避免 li > p 这类嵌套重复计数
+        const blocks = Array.from(source.querySelectorAll(BLOCK_SELECTOR)).filter((block) => {
+          const outer = block.parentElement?.closest(BLOCK_SELECTOR)
+          return !outer || !source.contains(outer)
+        })
+        const texts = blocks.map((block) => block.innerText.trim())
+        if (texts.length === 0) return null
+        const total = texts.reduce((n, t) => n + t.length, 0)
+        if (total <= BACKGROUND_BEFORE + BACKGROUND_AFTER) return texts.filter(Boolean).join('\n')
+        let at = blocks.findIndex((block) => block.contains(element))
+        if (at < 0) at = 0
+        const picked = [texts[at]]
+        let budget = BACKGROUND_BEFORE
+        for (let i = at - 1; i >= 0 && budget > 0; i -= 1) {
+          picked.unshift(texts[i].slice(-budget))
+          budget -= texts[i].length
+        }
+        budget = BACKGROUND_AFTER
+        for (let i = at + 1; i < texts.length && budget > 0; i += 1) {
+          picked.push(texts[i].slice(0, budget))
+          budget -= texts[i].length
+        }
+        const joined = picked.filter(Boolean).join('\n').trim()
+        return joined === '' ? null : joined
+      } catch {
+        return null
+      }
+    }
+
     async function copyText(text) {
       try {
         await navigator.clipboard.writeText(text)
@@ -386,6 +441,7 @@ window.__ModuleLoader__.load({
         lookup: false,
         draft: '',
         context: null,
+        background: null,
         exchanges: [],
         pending: [],
         running: false,
@@ -499,8 +555,13 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function askInSide(sessionId, selection) {
-      patchSide(sessionId, { context: hasText(selection) ? String(selection).trim() : null })
+    function askInSide(sessionId, selection, background = null) {
+      const context = hasText(selection) ? String(selection).trim() : null
+      // 背景和选区一样时不重复带
+      const extra = context !== null && hasText(background) && String(background).trim() !== context
+        ? String(background).trim()
+        : null
+      patchSide(sessionId, { context, background: extra })
       openSideTab(sessionId)
       window.setTimeout(() => {
         document.querySelector(`[data-qsc-side-input="${CSS.escape(sessionId)}"]`)?.focus()
@@ -524,17 +585,20 @@ window.__ModuleLoader__.load({
         running: true,
         notice: options.autoBring ? tr('side_summarizing') : null,
         autoBring: options.autoBring ? { index: base, source: { kind: 'side', time: Date.now() } } : side.autoBring,
-        pending: [...side.pending, { id: pendingId, question: text, base, time: Date.now(), summary, failed: null, kind: options.kind }],
+        pending: [...side.pending, {
+          id: pendingId, question: text, base, time: Date.now(), summary, failed: null, kind: options.kind, background: options.background ?? null,
+        }],
       }))
       const { lookup } = getState(sessionId).side
       let childId = getState(sessionId).side.childId
-      const start = () => call('side.start', { parentSessionId: sessionId, text, lookup, kind: options.kind })
+      const background = options.background ?? undefined
+      const start = () => call('side.start', { parentSessionId: sessionId, text, lookup, kind: options.kind, background })
       let result
       if (childId === null) {
         result = await start()
         if (result.ok) childId = result.value.childId
       } else {
-        result = await call('side.ask', { childId, parentSessionId: sessionId, text, lookup, kind: options.kind })
+        result = await call('side.ask', { childId, parentSessionId: sessionId, text, lookup, kind: options.kind, background })
         if (!result.ok && result.error?.message === 'side-session-gone') {
           // 侧聊会话随宿主重启失效：新开一个继续问，历史不保留。
           result = await start()
@@ -565,7 +629,7 @@ window.__ModuleLoader__.load({
       const item = getState(sessionId).side.pending.find((p) => p.id === pendingId)
       if (!item) return
       patchSide(sessionId, (side) => ({ pending: side.pending.filter((p) => p.id !== pendingId) }))
-      void sendSide(sessionId, item.question, { kind: item.kind, autoBring: item.summary })
+      void sendSide(sessionId, item.question, { kind: item.kind, autoBring: item.summary, background: item.background })
     }
 
     /** 摘要后带回：让侧聊用它继承的模型再压缩一次，完成后自动进托盘。 */
@@ -625,7 +689,14 @@ window.__ModuleLoader__.load({
   --qsc-tint: color-mix(in srgb, var(--qsc-accent) 7%, transparent);
   --qsc-tint2: color-mix(in srgb, var(--qsc-accent) 14%, transparent);
 }
-.qsc-root { width: 100%; box-sizing: border-box; margin: 0 0 8px; }
+/* 托盘外框照宿主排队条（QueueDock）的几何：与输入框卡片同宽居中，底边贴住卡片顶部。 */
+.qsc-root {
+  box-sizing: border-box; flex: none;
+  width: calc(100% - var(--dsh-composer-side-clearance, 0px) * 2 - var(--dsh-composer-dock-inset, 0px) * 2);
+  max-width: calc(var(--dsh-composer-card-max-width, 100%) - var(--dsh-composer-dock-inset, 0px) * 2);
+  margin: 0 auto calc(0px - var(--dsh-composer-stack-gap, 6px) - 3px);
+  padding: 0 var(--dsh-composer-dock-inset, 0px);
+}
 .qsc-icon-btn {
   width: 24px; height: 24px; border: 0; background: transparent; border-radius: 6px; cursor: pointer; padding: 0;
   color: var(--qsc-fg3); display: inline-flex; align-items: center; justify-content: center; flex: none;
@@ -636,7 +707,11 @@ window.__ModuleLoader__.load({
 .qsc-ic { width: 14px; height: 14px; flex: none; }
 
 /* 托盘 */
-.qsc-tray { border: 1px solid var(--qsc-line2); background: var(--qsc-bg); border-radius: 14px; overflow: hidden; }
+.qsc-tray {
+  border: 0.5px solid var(--qsc-line2); border-bottom: none; border-radius: var(--dsw-radius-lg, 14px) var(--dsw-radius-lg, 14px) 0 0;
+  background: var(--dsw-specific-menu, var(--qsc-bg)); backdrop-filter: var(--dsw-menu-backdrop-filter, none); overflow: hidden;
+  padding-bottom: 3px;
+}
 .qsc-head { display: flex; align-items: center; gap: 7px; padding: 9px 10px 7px 12px; font-size: 12px; color: var(--qsc-fg3); }
 .qsc-head > .qsc-ic { color: var(--qsc-accent); }
 .qsc-head b { font-size: 13px; color: var(--qsc-fg); font-weight: 600; }
@@ -760,6 +835,9 @@ window.__ModuleLoader__.load({
 .qsc-q-quote { display: block; color: var(--qsc-fg2); background: var(--qsc-tint); border-left: 2px solid color-mix(in srgb, var(--qsc-accent) 45%, transparent); padding: 2px 7px; margin: 2px 0 4px; border-radius: 0 5px 5px 0; }
 .qsc-a { margin-top: 8px; font-size: 13px; line-height: 1.65; color: var(--qsc-fg); white-space: pre-wrap; word-break: break-word; user-select: text; }
 .qsc-a.muted { color: var(--qsc-fg3); }
+.qsc-a.md { white-space: normal; }
+.qsc-a.md > :first-child { margin-top: 0; }
+.qsc-a.md > :last-child { margin-bottom: 0; }
 .qsc-card-actions { display: flex; align-items: center; gap: 6px; margin-top: 9px; }
 .qsc-card-actions:empty { display: none; }
 .qsc-act {
@@ -774,6 +852,8 @@ window.__ModuleLoader__.load({
 .qsc-composer-head b { color: var(--qsc-fg); font-weight: 600; font-size: 12.5px; }
 .qsc-composer-head .qsc-pill { margin-left: auto; }
 .qsc-context { display: flex; gap: 6px; align-items: flex-start; background: var(--qsc-tint); border-left: 2px solid color-mix(in srgb, var(--qsc-accent) 45%, transparent); border-radius: 0 6px 6px 0; padding: 4px 4px 4px 8px; font-size: 12px; color: var(--qsc-fg2); }
+.qsc-context-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.qsc-context-extra { font-size: 11px; color: var(--qsc-fg3); }
 .qsc-context .txt { flex: 1 1 auto; min-width: 0; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; white-space: pre-wrap; }
 .qsc-input-row { display: flex; gap: 8px; align-items: flex-end; border: 1px solid var(--qsc-line2); border-radius: 10px; padding: 7px 7px 7px 10px; }
 .qsc-input-row:focus-within { border-color: var(--qsc-accent); box-shadow: 0 0 0 3px var(--qsc-tint2); }
@@ -1089,9 +1169,10 @@ window.__ModuleLoader__.load({
           onMouseDown: keep,
           onClick: () => {
             const text = readText()
+            const background = selectionBackground()
             clearSelection()
             dismiss()
-            askInSide(sessionId, text)
+            askInSide(sessionId, text, background)
           },
         }, tr('tb_ask')),
         h('button', {
@@ -1155,6 +1236,38 @@ window.__ModuleLoader__.load({
       }))
     }
 
+    /** Markdown 渲染出错时退回纯文本，不让整个侧聊标签页白屏。 */
+    class MarkdownBoundary extends React.Component {
+      constructor(props) {
+        super(props)
+        this.state = { failed: false }
+      }
+
+      static getDerivedStateFromError() {
+        return { failed: true }
+      }
+
+      render() {
+        return this.state.failed ? this.props.fallback : this.props.children
+      }
+    }
+
+    function AnswerBody({ text }) {
+      const labels = React.useMemo(() => ({
+        code: {
+          copyLabel: tr('side_copy'),
+          copiedLabel: tr('side_copied'),
+          toolbarLabels: { codeLabel: 'Code', wrapLabel: 'Wrap', unwrapLabel: 'Unwrap' },
+        },
+        footnotes: 'Footnotes',
+      }), [])
+      const plain = h('div', { className: 'qsc-a', 'data-qsc-answer': '' }, text)
+      if (MarkdownText === null) return plain
+      return h(MarkdownBoundary, { fallback: plain },
+        h('div', { className: 'qsc-a md', 'data-qsc-answer': '' },
+          h(MarkdownText, { text, streaming: false, labels, variant: 'compact' })))
+    }
+
     function ExchangeCard({ sessionId, item }) {
       const [copied, setCopied] = useState(false)
       let status
@@ -1174,7 +1287,7 @@ window.__ModuleLoader__.load({
         item.failed
           ? h('div', { className: 'qsc-side-error' }, item.failed)
           : item.answer
-            ? h('div', { className: 'qsc-a', 'data-qsc-answer': '' }, item.answer)
+            ? h(AnswerBody, { text: item.answer })
             : item.answering ? h('div', { className: 'qsc-a muted' }, '…') : null,
         h('div', { className: 'qsc-card-actions' },
           item.failed
@@ -1241,8 +1354,9 @@ window.__ModuleLoader__.load({
         const contextBlock = side.context === null
           ? ''
           : `${tr('side_context')}：\n${side.context.split('\n').map((l) => `> ${l}`).join('\n')}\n\n`
-        patchSide(sessionId, { draft: '', context: null })
-        void sendSide(sessionId, `${contextBlock}${typed}`)
+        const background = side.context === null ? null : side.background
+        patchSide(sessionId, { draft: '', context: null, background: null })
+        void sendSide(sessionId, `${contextBlock}${typed}`, { background })
       }
 
       const onBodyMouseUp = () => {
@@ -1298,8 +1412,12 @@ window.__ModuleLoader__.load({
                 : null),
             side.context !== null
               ? h('div', { className: 'qsc-context' },
-                  h('span', { className: 'txt' }, side.context),
-                  h('button', { type: 'button', className: 'qsc-icon-btn', title: tr('side_removeContext'), 'aria-label': tr('side_removeContext'), onClick: () => patchSide(sessionId, { context: null }) }, I.close()))
+                  h('span', { className: 'qsc-context-body' },
+                    h('span', { className: 'txt' }, side.context),
+                    side.background
+                      ? h('span', { className: 'qsc-context-extra', title: side.background }, tr('side_background', { n: side.background.length }))
+                      : null),
+                  h('button', { type: 'button', className: 'qsc-icon-btn', title: tr('side_removeContext'), 'aria-label': tr('side_removeContext'), onClick: () => patchSide(sessionId, { context: null, background: null }) }, I.close()))
               : null,
             h('div', { className: 'qsc-input-row' },
               h('textarea', {

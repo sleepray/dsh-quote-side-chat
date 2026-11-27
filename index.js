@@ -23,8 +23,12 @@ export const inject = ['connection', 'agents', 'workspaceRegistry', 'sessionQuer
 
 const ROUTE = '/api/quote-chat'
 
-/** 每条侧聊用户消息前面的说明行；读回日志时按这个前缀剥掉，只显示用户原话。 */
-const HEADER_RE = /^〔侧聊[^〕\n]*〕\n\n/u
+/**
+ * 每条侧聊用户消息前面的说明行，以及可选的「所在消息前后文」块；
+ * 读回日志时按这个前缀整体剥掉，只显示用户原话。
+ */
+const HEADER_RE = /^〔侧聊[^〕\n]*〕\n\n(?:〔所在消息前后文[^〕\n]*〕\n[\s\S]*?\n〔\/前后文〕\n\n)?/u
+const MAX_BACKGROUND = 4000
 
 const ARCHIVE_QUEUE = new Map()
 const PENDING_TURNS = new Map()
@@ -55,14 +59,18 @@ function sleep(ms) {
 /**
  * 给侧聊消息加上说明行。
  * @param {string} text 用户在侧聊里写的原话
- * @param {{ lookup: boolean, parentSessionId: string, kind?: string }} options
+ * @param {{ lookup: boolean, parentSessionId: string, kind?: string, background?: string }} options
+ *   background 是浏览器侧截下的、选区所在那条主对话消息的前后文
  */
-function framed(text, { lookup, parentSessionId, kind }) {
+function framed(text, { lookup, parentSessionId, kind, background }) {
   const tag = kind === 'summary' ? '侧聊·摘要' : '侧聊'
   const rule = lookup
     ? `这是用户在主对话旁边开的独立侧聊，回答不会进入主对话。需要时可以只读查看当前工作区文件，或参考主会话 @[主会话](dsh-session:${parentSessionId})；不要修改任何文件，回答尽量简洁。`
     : '这是用户在主对话旁边开的独立侧聊，回答不会进入主对话。本轮不要调用任何工具，只根据下面的内容直接、简洁地回答。'
-  return `〔${tag}：${rule}〕\n\n${text}`
+  const extra = typeof background === 'string' && background.trim() !== ''
+    ? `〔所在消息前后文（主对话原文片段，仅供理解提问）〕\n${background.trim().slice(0, MAX_BACKGROUND)}\n〔/前后文〕\n\n`
+    : ''
+  return `〔${tag}：${rule}〕\n\n${extra}${text}`
 }
 
 function textOf(content) {
@@ -173,7 +181,7 @@ export function apply(ctx) {
       })
       await archiveSide(childId)
       await deliverToSide(handle.agent, childId, framed(text, {
-        lookup: payload?.lookup === true, parentSessionId, kind: payload?.kind,
+        lookup: payload?.lookup === true, parentSessionId, kind: payload?.kind, background: payload?.background,
       }))
       return { childId }
     },
@@ -185,7 +193,7 @@ export function apply(ctx) {
       const agent = ctx.agents.get(childId)
       if (agent === undefined) throw new Error('side-session-gone')
       await deliverToSide(agent, childId, framed(text, {
-        lookup: payload?.lookup === true, parentSessionId, kind: payload?.kind,
+        lookup: payload?.lookup === true, parentSessionId, kind: payload?.kind, background: payload?.background,
       }))
       return { accepted: true }
     },

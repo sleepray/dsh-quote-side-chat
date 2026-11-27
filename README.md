@@ -50,7 +50,7 @@ the window so the host picks up the new version.
 | Reply to one quote | Type in the box under that quote (`Enter` = newline) |
 | Move between reply boxes | `Tab` / `⇧Tab`; `Tab` on the last one returns to the composer |
 | Send everything | Enter / send button in the composer, `⌘↵` in a reply box, or the tray footer link |
-| Ask in the side chat | Select text → *Ask in side chat* |
+| Ask in the side chat | Select text → *Ask in side chat*; the selection plus surrounding text from its message (up to ~2000 chars) goes along as background |
 | Bring an answer back | *Bring back* / *Summarize & bring back* under the answer, or select part of it |
 
 ## Limitations
