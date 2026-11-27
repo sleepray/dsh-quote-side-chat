@@ -71,7 +71,8 @@ only updates the browser half.
 - Each side question carries the full main-chat context; prompt caching keeps
   the cost low, but very long chats take longer to start answering.
 - With lookup off, "no tools" is a prompt instruction, not a permission rule.
-- Side-chat answers appear when the turn finishes; they are not streamed.
+- Side-chat answers stream in through ~0.5 s polling, so they arrive in small
+  bursts rather than token by token.
 
 ## License
 

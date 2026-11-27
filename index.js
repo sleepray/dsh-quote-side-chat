@@ -28,12 +28,14 @@ const ROUTE = '/api/quote-chat'
 const HEADER_RE = /^〔侧聊[^〕\n]*〕\n\n/u
 
 /** 告诉浏览器侧这个 host 支持哪些能力；浏览器侧据此判断 host 是否还是旧版本。 */
-const FEATURES = ['fork', 'model']
+const FEATURES = ['fork', 'model', 'stream']
 
 const ARCHIVE_QUEUE = new Map()
 const PENDING_TURNS = new Map()
 /** childId → { parentSessionId, forkedAt }：forkedAt 是分叉时主对话最后一个 turn/end 的 seq。 */
 const FORKS = new Map()
+/** childId → 正在生成的这一段：{ attemptId, text, reasoning }；生成结束（落盘）后删除。 */
+const LIVE = new Map()
 
 function json(status, body) {
   return Response.json(body, { status, headers: { 'cache-control': 'no-store' } })
@@ -123,6 +125,25 @@ function exchangesFrom(events) {
 }
 
 export function apply(ctx) {
+  // 侧聊回答边生成边显示：宿主在生成过程中广播 agent/assistant-stream，这里只收侧聊会话的增量。
+  ctx.on('agent/assistant-stream', ({ agent, frame }) => {
+    const id = agent?.session?.id
+    if (id === undefined || !FORKS.has(id)) return
+    if (frame.type === 'start') {
+      LIVE.set(id, { attemptId: frame.attemptId, text: '', reasoning: 0 })
+      return
+    }
+    const live = LIVE.get(id)
+    if (live === undefined || live.attemptId !== frame.attemptId) return
+    if (frame.type === 'end') {
+      LIVE.delete(id)
+    } else if (frame.chunk?.type === 'text-delta') {
+      live.text += frame.chunk.text
+    } else if (frame.chunk?.type === 'reasoning-delta') {
+      live.reasoning += frame.chunk.text.length
+    }
+  }, { global: true })
+
   const archiveSide = (sessionId) =>
     queueArchive(sessionId, () => ctx.workspaceRegistry.archiveSession(sessionId)).catch(() => {})
 
@@ -275,7 +296,14 @@ export function apply(ctx) {
         /* 日志暂时读不到时只报运行状态，不让轮询失败 */
       }
       const model = agent?.model?.current?.()
-      return { live: agent !== undefined, running, exchanges, model: model === undefined ? null : { ...model } }
+      const stream = running ? LIVE.get(childId) : undefined
+      return {
+        live: agent !== undefined,
+        running,
+        exchanges,
+        model: model === undefined ? null : { ...model },
+        streaming: stream === undefined ? null : { text: stream.text, reasoning: stream.reasoning },
+      }
     },
   }
 

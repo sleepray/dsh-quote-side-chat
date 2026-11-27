@@ -37,7 +37,8 @@ window.__ModuleLoader__.load({
     const MAX_QUOTES = 20
     const MAX_CHARS = 32000
     const LONG_SELECTION = 2000
-    const POLL_MS = 1200
+    /** 回答中时的轮询间隔；同时用来拉边生成边显示的增量文字。 */
+    const POLL_MS = 500
     const PENDING_TIMEOUT_MS = 20000
 
     /* ------------------------------------------------------------------ */
@@ -89,7 +90,8 @@ window.__ModuleLoader__.load({
       side_answering: '回答中',
       side_phaseForking: '正在从主对话分叉侧聊…（对话越长越久）',
       side_phaseSending: '正在发送…',
-      side_phaseThinking: '模型正在阅读主对话并思考…',
+      side_phaseThinking: '模型正在阅读主对话…',
+      side_phaseReasoning: '模型正在思考…（已思考 {n} 字）',
       side_elapsed: '{n} 秒',
       side_preparing: '准备中',
       side_modelLoading: '正在读取模型列表…',
@@ -170,7 +172,8 @@ window.__ModuleLoader__.load({
       side_answering: 'Answering',
       side_phaseForking: 'Forking the main chat… (longer chats take longer)',
       side_phaseSending: 'Sending…',
-      side_phaseThinking: 'The model is reading the main chat and thinking…',
+      side_phaseThinking: 'The model is reading the main chat…',
+      side_phaseReasoning: 'The model is thinking… ({n} chars so far)',
       side_elapsed: '{n}s',
       side_preparing: 'Preparing',
       side_modelLoading: 'Loading models…',
@@ -424,6 +427,7 @@ window.__ModuleLoader__.load({
         model: null,
         effort: '',
         preparing: null,
+        live: null,
         pending: [],
         running: false,
         notice: null,
@@ -714,7 +718,8 @@ window.__ModuleLoader__.load({
         }
         autoBring = null
       }
-      patchSide(sessionId, { exchanges: list, pending, running: stillRunning, autoBring, notice })
+      const live = running && result.value?.streaming ? result.value.streaming : null
+      patchSide(sessionId, { exchanges: list, pending, running: stillRunning, autoBring, notice, live })
       if (bring !== null) addQuote(sessionId, bring.text, bring.source)
     }
 
@@ -911,6 +916,8 @@ window.__ModuleLoader__.load({
 .qsc-select:hover { background-color: var(--qsc-hover); color: var(--qsc-fg); }
 .qsc-select:focus-visible { outline: 2px solid var(--qsc-accent); outline-offset: 1px; }
 .qsc-select.effort { max-width: 130px; }
+.qsc-caret { display: inline-block; width: 7px; height: 14px; margin-top: 4px; border-radius: 2px; background: var(--qsc-accent); animation: qsc-blink 1s steps(2, start) infinite; }
+@keyframes qsc-blink { to { visibility: hidden; } }
 .qsc-working { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 12.5px; color: var(--qsc-fg2); }
 .qsc-working-time { color: var(--qsc-fg3); font-variant-numeric: tabular-nums; }
 .qsc-spinner {
@@ -1320,7 +1327,7 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function AnswerBody({ text }) {
+    function AnswerBody({ text, streaming = false }) {
       const labels = React.useMemo(() => ({
         code: {
           copyLabel: tr('side_copy'),
@@ -1333,17 +1340,21 @@ window.__ModuleLoader__.load({
       if (MarkdownText === null) return plain
       return h(MarkdownBoundary, { fallback: plain },
         h('div', { className: 'qsc-a md', 'data-qsc-answer': '' },
-          h(MarkdownText, { text, streaming: false, labels, variant: 'compact' })))
+          h(MarkdownText, { text, streaming, labels, variant: 'compact' })))
     }
 
     /** 等待回答时的加载行：转圈 + 当前阶段 + 已等待秒数。 */
-    function Working({ since, phase }) {
+    function Working({ since, phase, reasoning = 0 }) {
       const [now, setNow] = useState(() => Date.now())
       useEffect(() => {
         const timer = window.setInterval(() => setNow(Date.now()), 1000)
         return () => window.clearInterval(timer)
       }, [])
-      const label = phase === 'forking' ? tr('side_phaseForking') : phase === 'sending' ? tr('side_phaseSending') : tr('side_phaseThinking')
+      const label = phase === 'forking'
+        ? tr('side_phaseForking')
+        : phase === 'sending'
+          ? tr('side_phaseSending')
+          : reasoning > 0 ? tr('side_phaseReasoning', { n: reasoning }) : tr('side_phaseThinking')
       const seconds = typeof since === 'number' ? Math.max(0, Math.round((now - since) / 1000)) : null
       return h('div', { className: 'qsc-working', role: 'status' },
         h('span', { className: 'qsc-spinner', 'aria-hidden': true }),
@@ -1371,7 +1382,13 @@ window.__ModuleLoader__.load({
           ? h('div', { className: 'qsc-side-error' }, item.failed)
           : item.answer
             ? h(AnswerBody, { text: item.answer })
-            : item.answering ? h(Working, { since: item.time, phase: item.phase ?? 'thinking' }) : null,
+            : item.answering
+              ? item.live?.text
+                ? h(React.Fragment, null,
+                    h(AnswerBody, { text: item.live.text, streaming: true }),
+                    h('span', { className: 'qsc-caret', 'aria-hidden': true }))
+                : h(Working, { since: item.time, phase: item.phase ?? 'thinking', reasoning: item.live?.reasoning ?? 0 })
+              : null,
         h('div', { className: 'qsc-card-actions' },
           item.failed
             ? h('button', { type: 'button', className: 'qsc-act primary', onClick: () => retryPending(sessionId, item.pendingId) }, tr('side_retry'))
@@ -1437,6 +1454,9 @@ window.__ModuleLoader__.load({
       for (const p of side.pending) {
         items.push({ key: p.id, pendingId: p.id, question: p.question, answer: '', summary: p.summary, time: p.time, phase: p.phase, answering: p.failed === null, failed: p.failed })
       }
+      // 正在生成的增量文字挂到最后一条「回答中」的卡片上
+      const answering = items.findLast((item) => item.answering)
+      if (answering && side.live) answering.live = side.live
 
       const submit = () => {
         const typed = side.draft.trim()
