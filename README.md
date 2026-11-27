@@ -85,6 +85,13 @@ only updates the browser half.
 - With lookup off, "no tools" is a prompt instruction, not a permission rule.
 - Side-chat answers stream in through ~0.5 s polling, so they arrive in small
   bursts rather than token by token.
+- Each answer card ends with a line such as `15s total · first output 2.8s ·
+  cache hit 72%`: total runs from the question to the end of the turn, first
+  output to the first streamed text or reasoning, and the cache hit rate is
+  `cacheReadTokens / (inputTokens + cacheReadTokens)` of the turn's first
+  request (shown in a warning color below 50%). First output is kept in host
+  memory only, so answers from before a host restart show the other two. Time
+  spent forking before the question is sent is not included.
 
 ## License
 

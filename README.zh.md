@@ -22,7 +22,13 @@
 
 ## 安装
 
-从本地目录：
+直接从 GitHub 安装，不需要克隆：
+
+```bash
+dsh plugin add github:sleepray/dsh-quote-side-chat
+```
+
+从本地目录安装：
 
 ```bash
 dsh plugin install /绝对路径/dsh-quote-side-chat
@@ -66,6 +72,7 @@ dsh plugin install /绝对路径/dsh-quote-side-chat
 - 其他插件把动态内容写进系统提示时（如 `dsh-free-search` 的当前搜索模式），内容一变主对话自己的缓存也会失效，侧聊同样受影响。
 - 「查信息」关闭时只是在提示里要求侧聊不调用工具，并非权限层面的硬限制。
 - 侧聊回答边生成边显示，但走约 0.5 秒一次的轮询，是一小段一小段出来，不是逐字。
+- 每张回答卡底部有一行「用时 15s · 首字 2.8s · 缓存命中 72%」：用时从提问算到回合结束，首字算到第一段正文或思考输出，缓存命中是这次第一个请求的 `cacheReadTokens / (inputTokens + cacheReadTokens)`，低于 50% 显示警告色。首字只记在 host 内存里，宿主重启前的旧问答只显示另外两项；发出提问前的分叉耗时不计入。
 
 ## 许可
 
