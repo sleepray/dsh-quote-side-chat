@@ -30,7 +30,7 @@ const ROUTE = '/api/quote-chat'
 const HEADER_RE = /^〔侧聊[^〕\n]*〕\n\n/u
 
 /** 告诉浏览器侧这个 host 支持哪些能力；浏览器侧据此判断 host 是否还是旧版本。 */
-const FEATURES = ['fork', 'model', 'stream']
+const FEATURES = ['fork', 'model', 'stream', 'timing']
 
 const ARCHIVE_QUEUE = new Map()
 const PENDING_TURNS = new Map()
@@ -38,6 +38,8 @@ const PENDING_TURNS = new Map()
 const FORKS = new Map()
 /** childId → 正在生成的这一段：{ attemptId, text, reasoning }；生成结束（落盘）后删除。 */
 const LIVE = new Map()
+/** childId → 每次生成第一段输出（正文或思考）到达的时间戳，用来算「首字」；只在内存里，宿主重启后旧问答不显示首字。 */
+const FIRST_OUTPUT = new Map()
 
 /*
  * 缓存路由：让侧聊请求落到主对话所在的上游机器。
@@ -151,8 +153,13 @@ function lastTurnEnd(agent) {
   return undefined
 }
 
-/** 把「问 → 答」从侧聊自己的事件里读出来；答取两条提问之间最后一段非空助手文本。 */
-function exchangesFrom(events) {
+/**
+ * 把「问 → 答」从侧聊自己的事件里读出来；答取两条提问之间最后一段非空助手文本。
+ * 每条还带耗时统计：durationMs（提问到回合结束）、firstOutputMs（提问到第一段输出）、
+ * cacheHit（这条的第一次模型请求里，缓存读取占提示词的比例，0~1）。
+ * @param firstOutputs 这个侧聊会话在内存里记下的首段输出时间戳（可为空）
+ */
+function exchangesFrom(events, firstOutputs = []) {
   const exchanges = []
   for (const event of events) {
     if (event?.type === 'user/message') {
@@ -167,15 +174,37 @@ function exchangesFrom(events) {
         time: typeof event.time === 'number' ? event.time : undefined,
       })
     } else if (event?.type === 'assistant/message' && exchanges.length > 0) {
+      const last = exchanges[exchanges.length - 1]
       const text = textOf(event.data?.message?.content)
-      if (text !== '') exchanges[exchanges.length - 1].answer = text
-    } else if (event?.type === 'turn/end' && event.data?.reason?.kind === 'error' && exchanges.length > 0) {
+      if (text !== '') last.answer = text
+      // 只看第一次请求：它是否命中缓存决定了要等多久；查文件的后续请求几乎总是命中
+      const usage = event.data?.usage
+      if (last.cacheHit === undefined && usage !== undefined) {
+        const input = Number(usage.inputTokens ?? 0)
+        const cached = Number(usage.cacheReadTokens ?? 0)
+        if (input + cached > 0) last.cacheHit = cached / (input + cached)
+      }
+    }
+    if (event?.type === 'turn/end' && exchanges.length > 0) {
+      const last = exchanges[exchanges.length - 1]
+      if (last.durationMs === undefined && last.time !== undefined && typeof event.time === 'number') {
+        last.durationMs = Math.max(0, event.time - last.time)
+      }
+    }
+    if (event?.type === 'turn/end' && event.data?.reason?.kind === 'error' && exchanges.length > 0) {
       // 模型报错（如账号没开这个模型的权限）时把原因带给浏览器，而不是只显示「没有回答」
       const last = exchanges[exchanges.length - 1]
       const message = event.data.reason.error?.message
       if (last.answer === '' && typeof message === 'string') last.error = message.slice(0, 400)
     }
   }
+  // 首字：提问之后、下一条提问之前最早的一段输出
+  exchanges.forEach((item, index) => {
+    if (item.time === undefined) return
+    const until = exchanges[index + 1]?.time ?? Infinity
+    const first = firstOutputs.find((at) => at >= item.time && at < until)
+    if (first !== undefined) item.firstOutputMs = first - item.time
+  })
   return exchanges
 }
 
@@ -192,7 +221,15 @@ export function apply(ctx) {
     if (live === undefined || live.attemptId !== frame.attemptId) return
     if (frame.type === 'end') {
       LIVE.delete(id)
-    } else if (frame.chunk?.type === 'text-delta') {
+      return
+    }
+    if (!live.firstSeen && (frame.chunk?.type === 'text-delta' || frame.chunk?.type === 'reasoning-delta')) {
+      live.firstSeen = true
+      const list = FIRST_OUTPUT.get(id) ?? []
+      list.push(Date.now())
+      FIRST_OUTPUT.set(id, list.slice(-200))
+    }
+    if (frame.chunk?.type === 'text-delta') {
       live.text += frame.chunk.text
     } else if (frame.chunk?.type === 'reasoning-delta') {
       live.reasoning += frame.chunk.text.length
@@ -363,12 +400,13 @@ export function apply(ctx) {
   }
 
   const readExchanges = async (childId) => {
+    const firstOutputs = FIRST_OUTPUT.get(childId) ?? []
     const own = ctx.agents.get(childId)?.session?.ownEvents?.()
-    if (Array.isArray(own)) return exchangesFrom(own)
+    if (Array.isArray(own)) return exchangesFrom(own, firstOutputs)
     // 会话没加载（比如宿主重启后）：从磁盘读，跳过分叉时继承的主对话历史
     const read = await ctx.sessionQuery.readSession(childId)
     const events = read?.events ?? []
-    return exchangesFrom(events.slice(Number(read?.inheritedEventCount ?? 0)))
+    return exchangesFrom(events.slice(Number(read?.inheritedEventCount ?? 0)), firstOutputs)
   }
 
   const ops = {

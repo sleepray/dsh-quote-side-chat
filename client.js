@@ -100,6 +100,10 @@ window.__ModuleLoader__.load({
       side_summary: '摘要后带回',
       side_bring: '直接带回',
       side_copy: '复制',
+      side_statTotal: '用时 {n}',
+      side_statFirst: '首字 {n}',
+      side_statCache: '缓存命中 {n}',
+      side_statTitle: '用时：从发出提问到回答结束；首字：从发出提问到模型开始输出（含思考）；缓存命中：这次第一个请求里，提示词有多少比例直接读了缓存。命中率低通常就是等得久的原因。',
       side_copied: '已复制',
       side_retry: '重试',
       side_pendingTitle: '待发送',
@@ -182,6 +186,10 @@ window.__ModuleLoader__.load({
       side_summary: 'Summarize & bring back',
       side_bring: 'Bring back',
       side_copy: 'Copy',
+      side_statTotal: '{n} total',
+      side_statFirst: 'first output {n}',
+      side_statCache: 'cache hit {n}',
+      side_statTitle: 'Total: from sending the question to the end of the answer. First output: until the model started producing output (including reasoning). Cache hit: the share of the first request\'s prompt served from the prompt cache; a low rate usually explains a long wait.',
       side_copied: 'Copied',
       side_retry: 'Retry',
       side_pendingTitle: 'Draft',
@@ -892,6 +900,8 @@ window.__ModuleLoader__.load({
 .qsc-a.md > :last-child { margin-bottom: 0; }
 .qsc-card-actions { display: flex; align-items: center; gap: 6px; margin-top: 9px; }
 .qsc-card-actions:empty { display: none; }
+.qsc-timing { display: block; margin-top: 6px; font-size: 11.5px; line-height: 1.5; color: var(--qsc-fg3); font-variant-numeric: tabular-nums; cursor: default; }
+.qsc-timing-low { color: var(--dsw-alias-state-warning-primary, #b26a00); }
 .qsc-act {
   border: 1px solid var(--qsc-line2); background: var(--qsc-bg); color: var(--qsc-fg2); border-radius: 7px; padding: 3px 9px;
   font-size: 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; font-family: inherit;
@@ -1362,6 +1372,36 @@ window.__ModuleLoader__.load({
         seconds !== null && seconds >= 1 ? h('span', { className: 'qsc-working-time' }, tr('side_elapsed', { n: seconds })) : null)
     }
 
+    /** 从 host 返回的一条问答里取出耗时统计；旧版 host 没有这些字段时返回 null。 */
+    function timingOf(ex) {
+      const pick = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
+      const timing = { durationMs: pick(ex.durationMs), firstOutputMs: pick(ex.firstOutputMs), cacheHit: pick(ex.cacheHit) }
+      return Object.values(timing).some((v) => v !== undefined) ? timing : null
+    }
+
+    /** 毫秒 → 「3.2s」/「12s」/「1m05s」 */
+    function seconds(ms) {
+      const sec = ms / 1000
+      if (sec < 10) return `${sec.toFixed(1)}s`
+      if (sec < 60) return `${Math.round(sec)}s`
+      const whole = Math.round(sec)
+      return `${Math.floor(whole / 60)}m${String(whole % 60).padStart(2, '0')}s`
+    }
+
+    /** 回答卡底部的一行小字：用时 · 首字 · 缓存命中；命中率低于一半时标成警告色。 */
+    function TimingLine({ timing }) {
+      const parts = []
+      if (timing.durationMs !== undefined) parts.push(tr('side_statTotal', { n: seconds(timing.durationMs) }))
+      if (timing.firstOutputMs !== undefined) parts.push(tr('side_statFirst', { n: seconds(timing.firstOutputMs) }))
+      const low = timing.cacheHit !== undefined && timing.cacheHit < 0.5
+      return h('span', { className: 'qsc-timing', title: tr('side_statTitle') },
+        parts.join(' · '),
+        timing.cacheHit !== undefined
+          ? h('span', { className: low ? 'qsc-timing-low' : undefined },
+              `${parts.length > 0 ? ' · ' : ''}${tr('side_statCache', { n: `${Math.round(timing.cacheHit * 100)}%` })}`)
+          : null)
+    }
+
     function ExchangeCard({ sessionId, item }) {
       const [copied, setCopied] = useState(false)
       let status
@@ -1406,7 +1446,8 @@ window.__ModuleLoader__.load({
                   }
                 },
               }, copied ? tr('side_copied') : tr('side_copy'))
-            : null))
+            : null),
+        !item.answering && item.timing ? h(TimingLine, { timing: item.timing }) : null)
     }
 
     function SideChatTab(props) {
@@ -1449,6 +1490,7 @@ window.__ModuleLoader__.load({
         answer: ex.answer,
         summary: ex.summary,
         time: ex.time,
+        timing: timingOf(ex),
         failed: ex.error ?? null,
         answering: index === side.exchanges.length - 1 && side.running && !ex.answer && !ex.error && side.pending.length === 0,
       }))
@@ -1515,7 +1557,7 @@ window.__ModuleLoader__.load({
             seg.exchanges.map((ex, i) => h(ExchangeCard, {
               key: `${seg.childId}:${i}`,
               sessionId,
-              item: { question: ex.question, answer: ex.answer, summary: ex.summary, time: ex.time, failed: ex.error ?? null },
+              item: { question: ex.question, answer: ex.answer, summary: ex.summary, time: ex.time, timing: timingOf(ex), failed: ex.error ?? null },
             })))),
           side.history.length > 0 && items.length > 0 ? h('div', { className: 'qsc-divider' }, tr('side_reforked')) : null,
           items.map((item) => h(ExchangeCard, { key: item.key, sessionId, item })),
