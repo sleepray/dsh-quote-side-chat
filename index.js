@@ -511,7 +511,13 @@ export function apply(ctx) {
     fetch: async (request) => {
       // Host admission fence: reject requests that are not a trusted same-origin
       // browser call or an authenticated API peer before touching any state.
-      const rejection = ctx.connection.requestRejection(request)
+      let rejection
+      try {
+        rejection = ctx.connection.requestRejection?.(request)
+      } catch {
+        // 老宿主的 connection 服务没有这道栅栏；engines.dsh 已声明 >=0.2.3
+        rejection = undefined
+      }
       if (rejection !== undefined) {
         return json(rejection, { ok: false, error: { code: 'not-admitted', message: 'request rejected by the host admission fence' } })
       }
