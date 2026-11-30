@@ -41,6 +41,14 @@ sidebar keeps working next to the main turn.
 
 ## Install
 
+Straight from GitHub, no checkout needed:
+
+```bash
+dsh plugin add github:sleepray/dsh-quote-side-chat
+```
+
+From a local checkout:
+
 ```bash
 dsh plugin install /absolute/path/to/dsh-quote-side-chat
 ```
