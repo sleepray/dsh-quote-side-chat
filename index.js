@@ -516,6 +516,7 @@ export function apply(ctx) {
       type: 'object',
       properties: {
         title: { type: 'string', description: 'New title, 1-80 characters, single line, no surrounding quotes.' },
+        sessionId: { type: 'string', description: 'Target session to rename. Omit to rename the conversation this tool is called from.' },
       },
       required: ['title'],
       additionalProperties: false,
@@ -534,13 +535,22 @@ export function apply(ctx) {
       const title = String(args?.title ?? '').replace(/\s+/g, ' ').trim()
       if (title === '') return { ok: false, title: '', error: 'title is empty' }
       if (title.length > 80) return { ok: false, title: '', error: 'title is longer than 80 characters' }
-      const agent = exec?.agent
-      if (agent === undefined) return { ok: false, title: '', error: 'no active session' }
-      const titles = ctx.get('sessionTitle')
-      if (typeof titles?.rename !== 'function') return { ok: false, title: '', error: 'sessionTitle service is unavailable' }
+      const explicit = typeof args?.sessionId === 'string' ? args.sessionId.trim() : ''
+      const targetId = explicit !== '' ? explicit : exec?.agent?.id
+      if (targetId === undefined || targetId === '') return { ok: false, title: '', error: 'no session to rename' }
       try {
+        // 走会话控制器：它按 sessionId 解析（必要时加载）目标会话，比只拿当前 agent 更通用。
+        const controller = ctx.sessionController
+        if (typeof controller?.rename === 'function') {
+          const accepted = await controller.rename({ sessionId: targetId, title })
+          return { ok: true, title: accepted?.title ?? title, sessionId: targetId }
+        }
+        const titles = ctx.get('sessionTitle')
+        if (typeof titles?.rename !== 'function') return { ok: false, title: '', error: 'sessionTitle service is unavailable' }
+        const agent = exec?.agent
+        if (agent === undefined) return { ok: false, title: '', error: 'only the current conversation can be renamed on this host' }
         const accepted = titles.rename(agent.session, title)
-        return { ok: true, title: accepted?.title ?? title }
+        return { ok: true, title: accepted?.title ?? title, sessionId: targetId }
       } catch (error) {
         return { ok: false, title: '', error: error instanceof Error ? error.message : String(error) }
       }
