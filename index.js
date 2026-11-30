@@ -504,6 +504,49 @@ export function apply(ctx) {
     },
   }
 
+
+  /**
+   * Agent-callable rename for the current conversation: the UI rename path goes
+   * through the client, so a session cannot rename itself without this.
+   */
+  ctx.inject(['tools'], (tctx) => tctx.effect(() => tctx.tools.register({
+    name: 'rename_session',
+    description: 'Rename the current conversation. Use it when the user asks to change this session\'s title, or when the title no longer describes what the session is about.',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'New title, 1-80 characters, single line, no surrounding quotes.' },
+      },
+      required: ['title'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { ok: { type: 'boolean' }, title: { type: 'string' }, error: { type: 'string' } },
+      },
+      render(_args, value) {
+        return [{ type: 'text', text: value.ok ? `Renamed this conversation to "${value.title}".` : `Rename failed: ${value.error}` }]
+      },
+    },
+    async execute(args, exec) {
+      const title = String(args?.title ?? '').replace(/\s+/g, ' ').trim()
+      if (title === '') return { ok: false, title: '', error: 'title is empty' }
+      if (title.length > 80) return { ok: false, title: '', error: 'title is longer than 80 characters' }
+      const agent = exec?.agent
+      if (agent === undefined) return { ok: false, title: '', error: 'no active session' }
+      const titles = ctx.get('sessionTitle')
+      if (typeof titles?.rename !== 'function') return { ok: false, title: '', error: 'sessionTitle service is unavailable' }
+      try {
+        const accepted = titles.rename(agent.session, title)
+        return { ok: true, title: accepted?.title ?? title }
+      } catch (error) {
+        return { ok: false, title: '', error: error instanceof Error ? error.message : String(error) }
+      }
+    },
+  }), 'quote-side-chat: rename tool'))
+
   ctx.effect(() => ctx.connection.fetch.register({
     path: ROUTE,
     methods: ['POST'],
