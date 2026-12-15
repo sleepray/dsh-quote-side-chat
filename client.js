@@ -68,6 +68,9 @@ window.__ModuleLoader__.load({
       tray_sending: '正在发送…',
       tray_busy: '输入框正忙，稍后再发',
       tray_overLimit: '已超过建议上限（{max} 条 / 32k 字），仍可发送，但模型可能抓不住重点',
+      tray_attach: '图片已加入输入框附件，随这条消息一起发出',
+      tray_attachFail: '图片没加上：{reason}',
+      tray_attachBtn: '添加图片',
       tray_longSel: '这段选区有 {n} 字，超过 2000 字，建议只引关键部分',
       tray_locateFail: '没在当前对话里找到原文',
       src_para: '第 {n} 段',
@@ -154,6 +157,9 @@ window.__ModuleLoader__.load({
       tray_sending: 'Sending…',
       tray_busy: 'The composer is busy, try again shortly',
       tray_overLimit: 'Over the suggested limit ({max} quotes / 32k chars). You can still send.',
+      tray_attach: 'Image added to the composer attachments; it goes out with this message',
+      tray_attachFail: 'Could not add the image: {reason}',
+      tray_attachBtn: 'Add image',
       tray_longSel: 'This selection has {n} characters (over 2000). Consider quoting only the key part.',
       tray_locateFail: 'Could not find the original text in this conversation',
       src_para: 'Para {n}',
@@ -224,6 +230,7 @@ window.__ModuleLoader__.load({
 
     /** apply() 里换成宿主 locale；未绑定或缺词时回落内置中文。 */
     let tr = (key, params) => format(zh[key] ?? key, params)
+    let pluginCtx = null
 
     /** apply() 时保存的宿主服务，供组件里打开侧栏使用。 */
     const host = { sidebarRight: undefined }
@@ -800,6 +807,8 @@ window.__ModuleLoader__.load({
 }
 .qsc-text:hover { color: var(--qsc-accent); }
 .qsc-meta { font-size: 11px; color: var(--qsc-fg3); margin-top: 2px; }
+.qsc-reply-attach { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; padding: 0; margin-left: 4px; border: 0; border-radius: 6px; background: transparent; color: var(--qsc-fg3); cursor: pointer; }
+.qsc-reply-attach:hover { background: var(--qsc-tint); color: var(--qsc-fg); }
 .qsc-reply-row {
   margin: 6px 0 0 30px; display: flex; gap: 6px; align-items: flex-start; cursor: text;
   border: 1px dashed var(--qsc-line2); border-radius: 8px; background: var(--qsc-bg); padding: 6px 9px;
@@ -988,6 +997,7 @@ window.__ModuleLoader__.load({
       chat: () => icon(['M2.5 3.5h8v6h-4.5l-2.5 2v-2h-1z', 'M10.5 6h3v5.5h-1v1.8l-2-1.8H7']),
       stop: () => icon(['M4.5 4.5h7v7h-7z'], 12),
       newChat: () => icon(['M3 3.5h10v9H3z', 'M8 6v4', 'M6 8h4']),
+      image: () => icon(['M3 3.5h10v9H3z', 'M3 10l3-3 2.5 2.5L10 8l3 3', 'M11 6.2a.8 .8 0 1 0 0-1.6.8 .8 0 0 0 0 1.6']),
     }
 
     function autosize(node, base) {
@@ -1098,6 +1108,47 @@ window.__ModuleLoader__.load({
       const clear = () => setState(sessionId, (s) => ({ ...s, quotes: [], notice: null }))
       const focusComposer = () => findComposerCard(rootRef.current)?.querySelector('[contenteditable="true"]')?.focus()
 
+      // 图片转成宿主输入框的草稿附件：它和拼好的文字一起经同一个 submit 发出。
+      const attachImages = useCallback((files) => {
+        const list = Array.from(files || []).filter((f) => f && typeof f.type === 'string' && f.type.startsWith('image/'))
+        if (list.length === 0) return
+        const conversation = pluginCtx?.get?.('conversation')
+        const addAttachments = inputActions?.addAttachments
+        if (conversation === undefined || typeof conversation.createDrafts !== 'function' || typeof addAttachments !== 'function') {
+          setState(sessionId, (s) => ({ ...s, notice: tr('tray_attachFail', { reason: 'composer attachment API unavailable' }) }))
+          return
+        }
+        try {
+          const sessions = pluginCtx.get('sessions')
+          const snapshot = sessions?.binding?.(sessionId)?.session?.getSnapshot?.()
+          const ordinary = snapshot === undefined || snapshot.subagent === null
+          const drafts = conversation.createDrafts(sessionId, list, ordinary)
+          if (addAttachments(drafts.map((d) => d.id))) {
+            setState(sessionId, (s) => ({ ...s, notice: tr('tray_attach') }))
+          } else {
+            conversation.releaseDraftAttachments?.(drafts)
+            setState(sessionId, (s) => ({ ...s, notice: tr('tray_attachFail', { reason: 'composer busy' }) }))
+          }
+        } catch (error) {
+          setState(sessionId, (s) => ({ ...s, notice: tr('tray_attachFail', { reason: error instanceof Error ? error.message : String(error) }) }))
+        }
+      }, [inputActions, sessionId])
+
+      const pickImages = useCallback(() => {
+        const input = document.createElement('input')
+        input.type = 'file'
+        input.accept = 'image/*'
+        input.multiple = true
+        input.style.display = 'none'
+        input.addEventListener('change', () => {
+          if (input.files && input.files.length > 0) attachImages(Array.from(input.files))
+          input.remove()
+        })
+        document.body.appendChild(input)
+        input.click()
+      }, [attachImages])
+
+
       const head = h('div', { className: 'qsc-head' },
         I.quote(),
         h('b', null, tr('tray_title')),
@@ -1157,6 +1208,19 @@ window.__ModuleLoader__.load({
                       patchReply(quote.id, e.target.value)
                       autosize(e.target, 19)
                     },
+                    onPaste: (e) => {
+                      const data = e.clipboardData
+                      if (!data) return
+                      const files = []
+                      for (const item of Array.from(data.items || [])) {
+                        if (item.kind !== 'file') continue
+                        const file = item.getAsFile()
+                        if (file && typeof file.type === 'string' && file.type.startsWith('image/')) files.push(file)
+                      }
+                      if (files.length === 0) return
+                      e.preventDefault()
+                      attachImages(files)
+                    },
                     onKeyDown: (e) => {
                       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                         e.preventDefault()
@@ -1174,11 +1238,33 @@ window.__ModuleLoader__.load({
                         replyRefs.current.get(quotes[index - 1].id)?.focus()
                       }
                     },
-                  })))))
+                  }),
+                  h('button', {
+                    type: 'button',
+                    className: 'qsc-reply-attach',
+                    title: tr('tray_attachBtn'),
+                    'aria-label': tr('tray_attachBtn'),
+                    onMouseDown: (e) => e.preventDefault(),
+                    onClick: (e) => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      pickImages()
+                    },
+                  }, I.image())))))
 
       const notices = [state.notice, overLimit ? tr('tray_overLimit', { max: MAX_QUOTES }) : null].filter(Boolean)
 
-      return h('div', { ref: rootRef, className: 'qsc-root', 'data-qsc-tray': '' },
+      const onDragOver = (e) => {
+        if (e.dataTransfer?.types?.includes('Files')) e.preventDefault()
+      }
+      const onDrop = (e) => {
+        const files = Array.from(e.dataTransfer?.files || [])
+        if (!files.some((f) => typeof f.type === 'string' && f.type.startsWith('image/'))) return
+        e.preventDefault()
+        attachImages(files)
+      }
+
+      return h('div', { ref: rootRef, className: 'qsc-root', 'data-qsc-tray': '', onDragOver, onDrop },
         h('div', { className: 'qsc-tray' },
           head,
           body,
@@ -1697,6 +1783,7 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'locale', 'uiConversation'],
       apply(ctx) {
+        pluginCtx = ctx
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'quote-side-chat: locale')
         const bound = ctx.locale.bind(NS)
         tr = (key, params) => {
