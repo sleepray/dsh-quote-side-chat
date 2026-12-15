@@ -68,7 +68,7 @@ window.__ModuleLoader__.load({
       tray_sending: '正在发送…',
       tray_busy: '输入框正忙，稍后再发',
       tray_overLimit: '已超过建议上限（{max} 条 / 32k 字），仍可发送，但模型可能抓不住重点',
-      tray_attach: '图片已加入输入框附件，随这条消息一起发出',
+      tray_attach: '图片已加到这条引用，发送时随消息一起发出',
       tray_attachFail: '图片没加上：{reason}',
       tray_attachBtn: '添加图片',
       tray_longSel: '这段选区有 {n} 字，超过 2000 字，建议只引关键部分',
@@ -157,7 +157,7 @@ window.__ModuleLoader__.load({
       tray_sending: 'Sending…',
       tray_busy: 'The composer is busy, try again shortly',
       tray_overLimit: 'Over the suggested limit ({max} quotes / 32k chars). You can still send.',
-      tray_attach: 'Image added to the composer attachments; it goes out with this message',
+      tray_attach: 'Image attached to this quote; it goes out with the message',
       tray_attachFail: 'Could not add the image: {reason}',
       tray_attachBtn: 'Add image',
       tray_longSel: 'This selection has {n} characters (over 2000). Consider quoting only the key part.',
@@ -1038,11 +1038,38 @@ window.__ModuleLoader__.load({
           setState(sessionId, (s) => ({ ...s, notice: tr('tray_busy') }))
           return
         }
+        const imageFiles = current.quotes.flatMap((q) => (q.images ?? []).map((img) => img.file)).filter(Boolean)
+        if (imageFiles.length > 0) {
+          const conversation = pluginCtx?.get?.('conversation')
+          const addAttachments = inputActions?.addAttachments
+          if (conversation === undefined || typeof conversation.createDrafts !== 'function' || typeof addAttachments !== 'function') {
+            setState(sessionId, (s) => ({ ...s, notice: tr('tray_attachFail', { reason: 'composer attachment API unavailable' }) }))
+            return
+          }
+          try {
+            const snapshot = pluginCtx.get('sessions')?.binding?.(sessionId)?.session?.getSnapshot?.()
+            const ordinary = snapshot === undefined || snapshot.subagent === null
+            const drafts = conversation.createDrafts(sessionId, imageFiles, ordinary)
+            if (!addAttachments(drafts.map((d) => d.id))) {
+              conversation.releaseDraftAttachments?.(drafts)
+              setState(sessionId, (s) => ({ ...s, notice: tr('tray_attachFail', { reason: 'composer busy' }) }))
+              return
+            }
+          } catch (error) {
+            setState(sessionId, (s) => ({ ...s, notice: tr('tray_attachFail', { reason: error instanceof Error ? error.message : String(error) }) }))
+            return
+          }
+        }
         const composed = composeMessage(current.quotes, draftRef.current)
         try {
           inputActions.setDraft(composed)
         } catch {
           return
+        }
+        for (const q of current.quotes) {
+          for (const img of q.images ?? []) {
+            try { URL.revokeObjectURL(img.url) } catch { /* 已释放 */ }
+          }
         }
         setState(sessionId, (s) => ({ ...s, quotes: [], collapsed: false, notice: null }))
         // 等编辑器把新草稿提交进状态，再走宿主自己的提交流水线。
@@ -1104,37 +1131,23 @@ window.__ModuleLoader__.load({
         for (const node of replyRefs.current.values()) autosize(node, 19)
       }, [quotes, state.collapsed])
 
-      // 图片转成宿主输入框的草稿附件：它和拼好的文字一起经同一个 submit 发出。
+      // 先只存在引用里；真正加入宿主草稿附件放到发送那一刻，避免输入框下方重复显示。
       const attachImages = useCallback((files, quoteId) => {
         const list = Array.from(files || []).filter((f) => f && typeof f.type === 'string' && f.type.startsWith('image/'))
         if (list.length === 0) return
-        const conversation = pluginCtx?.get?.('conversation')
-        const addAttachments = inputActions?.addAttachments
-        if (conversation === undefined || typeof conversation.createDrafts !== 'function' || typeof addAttachments !== 'function') {
-          setState(sessionId, (s) => ({ ...s, notice: tr('tray_attachFail', { reason: 'composer attachment API unavailable' }) }))
-          return
-        }
-        try {
-          const sessions = pluginCtx.get('sessions')
-          const snapshot = sessions?.binding?.(sessionId)?.session?.getSnapshot?.()
-          const ordinary = snapshot === undefined || snapshot.subagent === null
-          const drafts = conversation.createDrafts(sessionId, list, ordinary)
-          if (addAttachments(drafts.map((d) => d.id))) {
-            const added = drafts.map((d) => ({ id: d.id, previewUrl: d.previewUrl ?? '', name: d.name ?? '' }))
-            setState(sessionId, (s) => ({
-              ...s,
-              quotes: quoteId === undefined ? s.quotes : s.quotes.map((q) => (
-                q.id === quoteId ? { ...q, images: [...(q.images ?? []), ...added] } : q)),
-              notice: tr('tray_attach'),
-            }))
-          } else {
-            conversation.releaseDraftAttachments?.(drafts)
-            setState(sessionId, (s) => ({ ...s, notice: tr('tray_attachFail', { reason: 'composer busy' }) }))
-          }
-        } catch (error) {
-          setState(sessionId, (s) => ({ ...s, notice: tr('tray_attachFail', { reason: error instanceof Error ? error.message : String(error) }) }))
-        }
-      }, [inputActions, sessionId])
+        const added = list.map((file) => ({
+          id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name: file.name || 'image',
+          url: URL.createObjectURL(file),
+          file,
+        }))
+        setState(sessionId, (s) => ({
+          ...s,
+          quotes: quoteId === undefined ? s.quotes : s.quotes.map((q) => (
+            q.id === quoteId ? { ...q, images: [...(q.images ?? []), ...added] } : q)),
+          notice: tr('tray_attach'),
+        }))
+      }, [sessionId])
 
       const pickImages = useCallback((quoteId) => {
         const input = document.createElement('input')
@@ -1156,7 +1169,7 @@ window.__ModuleLoader__.load({
 
       const dropImages = (quote) => {
         for (const img of quote.images ?? []) {
-          try { inputActions?.removeAttachment?.(img.id) } catch { /* 宿主已释放 */ }
+          try { URL.revokeObjectURL(img.url) } catch { /* 已释放 */ }
         }
       }
       const removeQuote = (id) => {
@@ -1165,7 +1178,10 @@ window.__ModuleLoader__.load({
         setState(sessionId, (s) => ({ ...s, quotes: s.quotes.filter((q) => q.id !== id), notice: null }))
       }
       const removeImage = (quoteId, imageId) => {
-        try { inputActions?.removeAttachment?.(imageId) } catch { /* 宿主已释放 */ }
+        const target = getState(sessionId).quotes.find((q) => q.id === quoteId)?.images?.find((img) => img.id === imageId)
+        if (target) {
+          try { URL.revokeObjectURL(target.url) } catch { /* 已释放 */ }
+        }
         setState(sessionId, (s) => ({
           ...s,
           quotes: s.quotes.map((q) => (q.id === quoteId ? { ...q, images: (q.images ?? []).filter((img) => img.id !== imageId) } : q)),
@@ -1285,7 +1301,7 @@ window.__ModuleLoader__.load({
                 (quote.images && quote.images.length > 0)
                   ? h('div', { className: 'qsc-images' },
                       quote.images.map((img) => h('span', { key: img.id, className: 'qsc-thumb' },
-                        h('img', { src: img.previewUrl, alt: img.name || tr('tray_attachBtn'), draggable: false }),
+                        h('img', { src: img.url, alt: img.name || tr('tray_attachBtn'), draggable: false }),
                         h('button', {
                           type: 'button',
                           className: 'qsc-thumb-x',
