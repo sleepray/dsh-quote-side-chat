@@ -1099,15 +1099,6 @@ window.__ModuleLoader__.load({
         for (const node of replyRefs.current.values()) autosize(node, 19)
       }, [quotes, state.collapsed])
 
-      if (!hasQuotes) return h('div', { ref: rootRef, hidden: true })
-
-      const removeQuote = (id) => setState(sessionId, (s) => ({ ...s, quotes: s.quotes.filter((q) => q.id !== id), notice: null }))
-      const patchReply = (id, reply) =>
-        setState(sessionId, (s) => ({ ...s, quotes: s.quotes.map((q) => (q.id === id ? { ...q, reply } : q)) }))
-      const toggle = () => setState(sessionId, (s) => ({ ...s, collapsed: !s.collapsed }))
-      const clear = () => setState(sessionId, (s) => ({ ...s, quotes: [], notice: null }))
-      const focusComposer = () => findComposerCard(rootRef.current)?.querySelector('[contenteditable="true"]')?.focus()
-
       // 图片转成宿主输入框的草稿附件：它和拼好的文字一起经同一个 submit 发出。
       const attachImages = useCallback((files) => {
         const list = Array.from(files || []).filter((f) => f && typeof f.type === 'string' && f.type.startsWith('image/'))
@@ -1148,6 +1139,16 @@ window.__ModuleLoader__.load({
         input.click()
       }, [attachImages])
 
+
+
+      if (!hasQuotes) return h('div', { ref: rootRef, hidden: true })
+
+      const removeQuote = (id) => setState(sessionId, (s) => ({ ...s, quotes: s.quotes.filter((q) => q.id !== id), notice: null }))
+      const patchReply = (id, reply) =>
+        setState(sessionId, (s) => ({ ...s, quotes: s.quotes.map((q) => (q.id === id ? { ...q, reply } : q)) }))
+      const toggle = () => setState(sessionId, (s) => ({ ...s, collapsed: !s.collapsed }))
+      const clear = () => setState(sessionId, (s) => ({ ...s, quotes: [], notice: null }))
+      const focusComposer = () => findComposerCard(rootRef.current)?.querySelector('[contenteditable="true"]')?.focus()
 
       const head = h('div', { className: 'qsc-head' },
         I.quote(),
