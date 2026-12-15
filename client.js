@@ -807,6 +807,11 @@ window.__ModuleLoader__.load({
 }
 .qsc-text:hover { color: var(--qsc-accent); }
 .qsc-meta { font-size: 11px; color: var(--qsc-fg3); margin-top: 2px; }
+.qsc-images { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 0 30px; }
+.qsc-thumb { position: relative; display: inline-flex; width: 48px; height: 48px; border-radius: 6px; overflow: hidden; border: 1px solid var(--qsc-line2); background: var(--qsc-bg); }
+.qsc-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.qsc-thumb-x { position: absolute; top: 1px; right: 1px; width: 16px; height: 16px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 50%; background: rgba(0,0,0,.55); color: #fff; cursor: pointer; }
+.qsc-thumb-x:hover { background: rgba(0,0,0,.8); }
 .qsc-reply-attach { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; padding: 0; margin-left: 4px; border: 0; border-radius: 6px; background: transparent; color: var(--qsc-fg3); cursor: pointer; }
 .qsc-reply-attach:hover { background: var(--qsc-tint); color: var(--qsc-fg); }
 .qsc-reply-row {
@@ -1100,7 +1105,7 @@ window.__ModuleLoader__.load({
       }, [quotes, state.collapsed])
 
       // 图片转成宿主输入框的草稿附件：它和拼好的文字一起经同一个 submit 发出。
-      const attachImages = useCallback((files) => {
+      const attachImages = useCallback((files, quoteId) => {
         const list = Array.from(files || []).filter((f) => f && typeof f.type === 'string' && f.type.startsWith('image/'))
         if (list.length === 0) return
         const conversation = pluginCtx?.get?.('conversation')
@@ -1115,7 +1120,13 @@ window.__ModuleLoader__.load({
           const ordinary = snapshot === undefined || snapshot.subagent === null
           const drafts = conversation.createDrafts(sessionId, list, ordinary)
           if (addAttachments(drafts.map((d) => d.id))) {
-            setState(sessionId, (s) => ({ ...s, notice: tr('tray_attach') }))
+            const added = drafts.map((d) => ({ id: d.id, previewUrl: d.previewUrl ?? '', name: d.name ?? '' }))
+            setState(sessionId, (s) => ({
+              ...s,
+              quotes: quoteId === undefined ? s.quotes : s.quotes.map((q) => (
+                q.id === quoteId ? { ...q, images: [...(q.images ?? []), ...added] } : q)),
+              notice: tr('tray_attach'),
+            }))
           } else {
             conversation.releaseDraftAttachments?.(drafts)
             setState(sessionId, (s) => ({ ...s, notice: tr('tray_attachFail', { reason: 'composer busy' }) }))
@@ -1125,14 +1136,14 @@ window.__ModuleLoader__.load({
         }
       }, [inputActions, sessionId])
 
-      const pickImages = useCallback(() => {
+      const pickImages = useCallback((quoteId) => {
         const input = document.createElement('input')
         input.type = 'file'
         input.accept = 'image/*'
         input.multiple = true
         input.style.display = 'none'
         input.addEventListener('change', () => {
-          if (input.files && input.files.length > 0) attachImages(Array.from(input.files))
+          if (input.files && input.files.length > 0) attachImages(Array.from(input.files), quoteId)
           input.remove()
         })
         document.body.appendChild(input)
@@ -1143,11 +1154,30 @@ window.__ModuleLoader__.load({
 
       if (!hasQuotes) return h('div', { ref: rootRef, hidden: true })
 
-      const removeQuote = (id) => setState(sessionId, (s) => ({ ...s, quotes: s.quotes.filter((q) => q.id !== id), notice: null }))
+      const dropImages = (quote) => {
+        for (const img of quote.images ?? []) {
+          try { inputActions?.removeAttachment?.(img.id) } catch { /* 宿主已释放 */ }
+        }
+      }
+      const removeQuote = (id) => {
+        const target = getState(sessionId).quotes.find((q) => q.id === id)
+        if (target) dropImages(target)
+        setState(sessionId, (s) => ({ ...s, quotes: s.quotes.filter((q) => q.id !== id), notice: null }))
+      }
+      const removeImage = (quoteId, imageId) => {
+        try { inputActions?.removeAttachment?.(imageId) } catch { /* 宿主已释放 */ }
+        setState(sessionId, (s) => ({
+          ...s,
+          quotes: s.quotes.map((q) => (q.id === quoteId ? { ...q, images: (q.images ?? []).filter((img) => img.id !== imageId) } : q)),
+        }))
+      }
       const patchReply = (id, reply) =>
         setState(sessionId, (s) => ({ ...s, quotes: s.quotes.map((q) => (q.id === id ? { ...q, reply } : q)) }))
       const toggle = () => setState(sessionId, (s) => ({ ...s, collapsed: !s.collapsed }))
-      const clear = () => setState(sessionId, (s) => ({ ...s, quotes: [], notice: null }))
+      const clear = () => {
+        for (const q of getState(sessionId).quotes) dropImages(q)
+        setState(sessionId, (s) => ({ ...s, quotes: [], notice: null }))
+      }
       const focusComposer = () => findComposerCard(rootRef.current)?.querySelector('[contenteditable="true"]')?.focus()
 
       const head = h('div', { className: 'qsc-head' },
@@ -1220,7 +1250,7 @@ window.__ModuleLoader__.load({
                       }
                       if (files.length === 0) return
                       e.preventDefault()
-                      attachImages(files)
+                      attachImages(files, quote.id)
                     },
                     onKeyDown: (e) => {
                       if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
@@ -1249,9 +1279,25 @@ window.__ModuleLoader__.load({
                     onClick: (e) => {
                       e.preventDefault()
                       e.stopPropagation()
-                      pickImages()
+                      pickImages(quote.id)
                     },
-                  }, I.image())))))
+                  }, I.image())),
+                (quote.images && quote.images.length > 0)
+                  ? h('div', { className: 'qsc-images' },
+                      quote.images.map((img) => h('span', { key: img.id, className: 'qsc-thumb' },
+                        h('img', { src: img.previewUrl, alt: img.name || tr('tray_attachBtn'), draggable: false }),
+                        h('button', {
+                          type: 'button',
+                          className: 'qsc-thumb-x',
+                          title: tr('tray_remove'),
+                          'aria-label': tr('tray_remove'),
+                          onClick: (e) => {
+                            e.preventDefault()
+                            e.stopPropagation()
+                            removeImage(quote.id, img.id)
+                          },
+                        }, I.close()))))
+                  : null)))
 
       const notices = [state.notice, overLimit ? tr('tray_overLimit', { max: MAX_QUOTES }) : null].filter(Boolean)
 
@@ -1262,7 +1308,8 @@ window.__ModuleLoader__.load({
         const files = Array.from(e.dataTransfer?.files || [])
         if (!files.some((f) => typeof f.type === 'string' && f.type.startsWith('image/'))) return
         e.preventDefault()
-        attachImages(files)
+        const last = getState(sessionId).quotes.at(-1)
+        attachImages(files, last?.id)
       }
 
       return h('div', { ref: rootRef, className: 'qsc-root', 'data-qsc-tray': '', onDragOver, onDrop },
